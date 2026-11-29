@@ -1,0 +1,24 @@
+{
+  "manifest_entries": 192805,
+  "paired": 192735,
+  "excluded": 70,
+  "verified": 192735,
+  "verification": {
+    "ESTRUTURAL_OK": 191762,
+    "VAZIO_REVISAR": 973
+  },
+  "sample_status": {
+    "RESTORE_PG_CONTEUDO_OK": 543
+  },
+  "automatic_drop": false,
+  "external_qc_required": true,
+  "full_content_equivalence_not_proven": true,
+  "recheck_sih": {
+    "OK": 23029
+  },
+  "original_audit": "audit_20261129_001201_293072",
+  "original_verification_sha256": "76a0360213252f11c751259582351dead82621208f9db0f30714b6dfe008d8c3",
+  "original_restore_sha256": "7e4dad02f29249156941d626e263dd3a2a3353740d0c190c6460e9403e4d0dcf",
+  "script_sha256": "f37305f6f165e6fdd13ab6a7eb3274e45903cc914e87669f00d2a7c9013f834e",
+  "method": "Strict source schema; validate all seven lineage fields if present; prior full decode reused only on matching SHA256 and decoded row count; current PG count; exact bidirectional EXCEPT ALL for rechecked recovery samples. Original storage measurement preserved."
+}
