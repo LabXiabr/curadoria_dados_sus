@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>suslabx | Identificação longitudinal SIA PA</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui,sans-serif}body{max-width:1200px;margin:auto;padding:24px}h1{font-size:1.7rem}h2{font-size:1.15rem}small,.muted{opacity:.75}.notice{padding:12px;border:1px solid #8793a0;border-radius:8px}.filters{display:flex;flex-wrap:wrap;gap:16px;align-items:end;margin:20px 0}label{display:grid;gap:4px}select,input{font:inherit;padding:7px;max-width:100%}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.card{border:1px solid #8793a0;border-radius:8px;padding:12px}.value{font-size:1.6rem;font-weight:650;font-variant-numeric:tabular-nums}.bar{height:14px;display:flex;border-radius:4px;overflow:hidden;background:#7774;margin:12px 0}.exact{background:#327d73}.window{background:#6085b5}.rest{background:#b68345}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:9px 10px;text-align:right;border-bottom:1px solid #8793a055;white-space:nowrap}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}#error{color:#b44}button{font:inherit}</style>
+</head>
+<body>
+<header><small>suslabx / SIA / Identidade</small><h1>Recuperação CNSPCN e PID — SIA PA</h1></header>
+<p class="notice">Diagnóstico de candidatos, não identidades atribuídas. Inventário local ainda não homologado. Nenhuma referência individual é exibida.</p>
+<div class="filters"><label>Carregar relatório agregado qc.json<input id="file" type="file" accept=".json,application/json"></label><label>UF<select id="uf"><option value="">Todas</option></select></label><label>Competência de<input id="lo" type="month"></label><label>Até<input id="hi" type="month"></label></div>
+<p id="meta" class="muted">Nenhum relatório carregado.</p><p id="error" role="alert"></p>
+<section class="cards" id="cards"></section>
+<div class="bar" id="bar" aria-label="Distribuição dos candidatos"></div>
+<p class="muted">Verde: candidato exato; azul: janela ±3 meses; ocre: restante entre registros APAC com autorização e competência válidas.</p>
+<h2>UF × competência</h2>
+<div class="scroll"><table><thead><tr><th>UF</th><th>Competência</th><th>PA do grupo</th><th>Elegíveis</th><th>Exato</th><th>±3 meses</th><th>Conflitos</th><th>Sem candidato</th><th>Meses fonte primária / 7</th></tr></thead><tbody id="rows"></tbody></table></div>
+<script>
+let data=null;
+const $=id=>document.getElementById(id);
+const fmt=n=>n.toLocaleString('pt-BR');
+function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
+function stats(b){const s=b.situacoes;const ex=s.CANDIDATO_EXATO||0,wi=s.CANDIDATO_JANELA||0;
+const eligible=b.registros-(s.NAO_APAC||0)-(s.AUTORIZ_INVALIDA||0)-(s.COMP_PA_INVALIDA||0);
+return {total:b.registros,eligible,ex,wi,conf:s.CONFLITO_CNSPCN||0,rest:eligible-ex-wi}}
+function render(){
+ if(!data)return;
+ const lo=$('lo').value.replace('-',''),hi=$('hi').value.replace('-','');
+ const blocks=data.blocks.filter(b=>(!$('uf').value||b.uf===$('uf').value)&&(!lo||b.competencia>=lo)&&(!hi||b.competencia<=hi));
+ const sum={total:0,eligible:0,ex:0,wi:0,conf:0,rest:0};$('rows').replaceChildren();
+ for(const b of blocks){const v=stats(b);for(const k of Object.keys(sum))sum[k]+=v[k];
+ const tr=node('tr');for(const x of [b.uf,b.competencia,fmt(v.total),fmt(v.eligible),fmt(v.ex),fmt(v.wi),fmt(v.conf),fmt(v.rest),b.primary_months+'/7'])tr.append(node('td',String(x)));$('rows').append(tr)}
+ const pct=sum.eligible?100*(sum.ex+sum.wi)/sum.eligible:0;
+ $('cards').replaceChildren();
+ for(const [l,v] of [['PA do grupo',fmt(sum.total)],['APAC elegíveis',fmt(sum.eligible)],['Candidato exato',fmt(sum.ex)],['Candidato ±3 meses',fmt(sum.wi)],['Cobertura candidata',pct.toFixed(2).replace('.',',')+'%'],['Sem candidato',fmt(sum.rest)],['Conflitos',fmt(sum.conf)],['IDs atribuídos',fmt(data.applied)]]){
+ const el=node('div',undefined,'card');el.append(node('div',l,'muted'),node('div',v,'value'));$('cards').append(el)}
+ $('bar').replaceChildren();for(const [n,cls] of [[sum.ex,'exact'],[sum.wi,'window'],[sum.rest,'rest']]){let e=node('div',undefined,cls);e.style.width=(sum.eligible?100*n/sum.eligible:0)+'%';$('bar').append(e)}
+ $('meta').textContent=data.run_id+' | '+data.group+' | '+data.completed+'/'+data.planned+' blocos processados | '+data.missing_pa+' blocos PA ausentes | '+blocks.length+' blocos no filtro';
+}
+function valid(d){return d&&d.version==='sia_identity_probe_v1'&&d.source_scope==='LOCAL_UNVERIFIED'&&Array.isArray(d.blocks)&&d.applied===0&&d.blocks.every(b=>/^[A-Z]{2}$/.test(b.uf)&&/^[0-9]{6}$/.test(b.competencia)&&Number.isSafeInteger(b.registros)&&b.registros>=0&&b.situacoes&&Object.values(b.situacoes).every(x=>Number.isSafeInteger(x)&&x>=0)&&Object.values(b.situacoes).reduce((a,x)=>a+x,0)===b.registros)}
+$('file').addEventListener('change',async()=>{try{const d=JSON.parse(await $('file').files[0].text());if(!valid(d))throw Error('Relatório incompatível ou contabilidade inválida.');data=d;$('uf').replaceChildren(new Option('Todas',''));for(const u of [...new Set(d.blocks.map(b=>b.uf))].sort())$('uf').append(new Option(u,u));$('error').textContent='';render()}catch(e){$('error').textContent=e.message}});
+for(const id of ['uf','lo','hi'])$(id).addEventListener('change',render);
+</script></body></html>
