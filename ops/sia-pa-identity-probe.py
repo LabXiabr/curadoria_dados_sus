@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -61,11 +62,13 @@ def atomic_json(path, value):
     temp.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)+"\n", encoding="utf-8")
     os.replace(temp, path)
 
-def connect(memory):
+def connect(memory, temp_dir=None):
     import duckdb
     c = duckdb.connect()
     c.execute("SET threads=1")
     c.execute("SET memory_limit="+lit(memory))
+    if temp_dir is not None:
+        c.execute("SET temp_directory="+lit(temp_dir))
     return c
 
 def inventory(root, ufs, lo, hi):
@@ -160,14 +163,14 @@ def check_stats(files):
         if (st.st_size,st.st_mtime_ns)!=(size,mtime):
             raise RuntimeError("input changed during run: "+path)
 
-def block(args, inv, uf, m):
+def block(args, inv, uf, m, work):
     primary,prefixes=GROUPS[args.group]
     pa=inv[("PA",uf,m)]
     ap=[(sub,mm,files) for (sub,u,mm),files in sorted(inv.items())
         if sub in APACS and u==uf and abs(mm-m)<=3]
     inputs=pa+[f for _,_,files in ap for f in files]
     check_stats(inputs)
-    with connect(args.memory) as c:
+    with tempfile.TemporaryDirectory(prefix=f'{uf}_{ym(m)}_',dir=work) as spill, connect(args.memory,spill) as c:
         pp=[]
         for path,_,_ in pa:
             missing=PA_FIELDS-schema(c,path)
@@ -266,7 +269,10 @@ def main():
             raise RuntimeError("no PA files in scope")
         files=[(sub,u,ym(m),str(Path(path).relative_to(root)),size,mtime)
                for (sub,u,m),entries in sorted(inv.items()) for path,size,mtime in entries]
-        config={"version":VERSION,"root":str(root),"group":args.group,"ufs":sorted(ufs),
+        import duckdb
+        config={"version":VERSION,"script_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                "duckdb":duckdb.__version__,"python":sys.version.split()[0],
+                "root":str(root),"group":args.group,"ufs":sorted(ufs),
                 "from":args.start,"to":args.end,"files":files}
         digest=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
         manifest=run/"manifest.json"
@@ -303,15 +309,29 @@ def main():
         if not args.execute:
             return
         todo=[(u,m) for u,m in planned if (u,m) not in results]
+        work=run/"work"
+        work.mkdir(exist_ok=True)
+        iterator=iter(todo)
         with cf.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            jobs={pool.submit(block,args,inv,u,m):(u,m) for u,m in todo}
-            for future in cf.as_completed(jobs):
-                u,m=jobs[future]
-                value=future.result()
-                atomic_json(checkpoint(u,m),dict(value,manifest_digest=digest))
-                results[(u,m)]=value
-                report()
-                print(f"DONE {u}/{ym(m)} {len(results)}/{len(planned)} rows={value['registros']}",flush=True)
+            jobs={}
+            def submit():
+                key=next(iterator,None)
+                if key is not None:
+                    u,m=key
+                    jobs[pool.submit(block,args,inv,u,m,work)]=key
+            for _ in range(args.workers):
+                submit()
+            while jobs:
+                finished,_=cf.wait(jobs,return_when=cf.FIRST_COMPLETED)
+                for future in finished:
+                    u,m=jobs.pop(future)
+                    value=future.result()
+                    atomic_json(checkpoint(u,m),dict(value,manifest_digest=digest))
+                    results[(u,m)]=value
+                    report()
+                    print(f"DONE {u}/{ym(m)} {len(results)}/{len(planned)} rows={value['registros']}",flush=True)
+                for _ in finished:
+                    submit()
         print("FINALIZADO QC SIA PA; candidates only, no identity assigned",flush=True)
 
 if __name__=="__main__":
