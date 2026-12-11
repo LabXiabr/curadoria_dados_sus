@@ -132,7 +132,7 @@ def classification(c, m, primary):
       FROM matches
     )
     SELECT p.n,p.doc,p.auth,p.cmp,
-      CASE WHEN ${eligible('p')} AND x.raw_min=x.raw_max THEN x.raw_min END AS raw_ref,
+      CASE WHEN {eligible('p')} AND x.raw_min=x.raw_max THEN x.raw_min END AS raw_ref,
       CASE
        WHEN coalesce(p.doc,'') NOT IN ('P','S') THEN 'NAO_APAC'
        WHEN NOT {auth_ok('p.auth')} THEN 'AUTORIZ_INVALIDA'
@@ -248,7 +248,7 @@ def verify_materialized(dest,digest,expected):
     v.pop("manifest_digest")
     return v
 
-def materialize(c,args,dest,digest,value,pp,ap,primary,m,prefix):
+def materialize(c,args,dest,digest,value,pp,ap,primary,m,prefix,inputs=()):
     # Never expose raw strings or individual tokens in QC JSON or logs.
     # Quarantined references also have a source token; they are not training labels.
     tmp=Path(tempfile.mkdtemp(prefix="."+dest.name+"_",dir=dest.parent))
@@ -322,6 +322,7 @@ def materialize(c,args,dest,digest,value,pp,ap,primary,m,prefix):
         if n!=value["registros"]:
             raise RuntimeError("reference grain mismatch")
         value["artifacts"]=art
+        check_stats(inputs)
         atomic_json(tmp/"complete.json",dict(value,manifest_digest=digest))
         os.rename(tmp,dest)
         return value
@@ -401,8 +402,7 @@ def block(args, inv, uf, m, work, private, digest, expected):
             "observed_family_months":len(observed),"primary_months":len(primary_months),
             "source_scope":"LOCAL_UNVERIFIED","situacoes":result,
             "perfil_formato":profile,"tipos_cnspcn":dict(source_types)}
-        value=materialize(c,args,dest,digest,value,pp,ap,primary,m,prefix)
-        check_stats(inputs)
+        value=materialize(c,args,dest,digest,value,pp,ap,primary,m,prefix,inputs)
         return value
 
 
@@ -511,13 +511,13 @@ def main():
         if manifest.exists() and json.loads(manifest.read_text())["digest"]!=digest:
             raise RuntimeError("manifest changed: new run-id required")
         atomic_json(manifest,{"digest":digest,"config":config})
-        expected={(u,m) for u in ufs for m in range(lo,hi+1)}
-        missing=expected-set(planned)
+        expected_scope={(u,m) for u in ufs for m in range(lo,hi+1)}
+        missing=expected_scope-set(planned)
         plan=run/"plan.tsv"
         with plan.open("w",newline="") as f:
             w=csv.writer(f,delimiter="\t")
             w.writerow(["uf","competencia","pa_files","apac_files_window","status"])
-            for u,m in sorted(expected):
+            for u,m in sorted(expected_scope):
                 n=len(inv.get(("PA",u,m),[]))
                 a=sum(len(v) for (s,uu,mm),v in inv.items() if s in APACS and uu==u and abs(mm-m)<=3)
                 w.writerow([u,ym(m),n,a,"OBSERVED" if n else "MISSING_PA"])
