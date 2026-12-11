@@ -15,7 +15,7 @@
 <section class="cards" id="cards"></section>
 <div class="bar" id="bar" aria-label="Distribuição dos candidatos"></div>
 <p class="muted">Verde: candidato exato; azul: janela ±3 meses; ocre: restante entre registros APAC com autorização e competência válidas.</p>
-<h2>UF × competência</h2>
+<h2>Perfil do pseudônimo de origem (V2)</h2><p class="muted">Somente contagens agregadas de referências únicas observadas; formato não comprova identidade.</p><div class="scroll"><table><thead><tr><th>Formato</th><th>Comprimento</th><th>Registros</th></tr></thead><tbody id="formats"></tbody></table></div><h2>UF × competência</h2>
 <div class="scroll"><table><thead><tr><th>UF</th><th>Competência</th><th>PA do grupo</th><th>Elegíveis</th><th>Exato</th><th>±3 meses</th><th>Conflitos</th><th>Sem candidato</th><th>Meses fonte primária / 7</th></tr></thead><tbody id="rows"></tbody></table></div>
 <script>
 let data=null;
@@ -32,6 +32,16 @@ function render(){
  const sum={total:0,eligible:0,ex:0,wi:0,conf:0,rest:0};$('rows').replaceChildren();
  for(const b of blocks){const v=stats(b);for(const k of Object.keys(sum))sum[k]+=v[k];
  const tr=node('tr');for(const x of [b.uf,b.competencia,fmt(v.total),fmt(v.eligible),fmt(v.ex),fmt(v.wi),fmt(v.conf),fmt(v.rest),b.primary_months+'/7'])tr.append(node('td',String(x)));$('rows').append(tr)}
+ const formats=new Map();
+ for(const b of blocks)for(const r of (b.perfil_formato||[])){
+   const k=JSON.stringify([r.formato,r.comprimento]);formats.set(k,(formats.get(k)||0)+r.registros)
+ }
+ $('formats').replaceChildren();
+ for(const [key,n] of [...formats.entries()].sort((a,b)=>b[1]-a[1])){
+   const [shape,len]=JSON.parse(key);const tr=node('tr');
+   for(const v of [shape,String(len),fmt(n)])tr.append(node('td',v));
+   $('formats').append(tr)
+ }
  const pct=sum.eligible?100*(sum.ex+sum.wi)/sum.eligible:0;
  $('cards').replaceChildren();
  for(const [l,v] of [['PA do grupo',fmt(sum.total)],['APAC elegíveis',fmt(sum.eligible)],['Candidato exato',fmt(sum.ex)],['Candidato ±3 meses',fmt(sum.wi)],['Cobertura candidata',pct.toFixed(2).replace('.',',')+'%'],['Sem candidato',fmt(sum.rest)],['Conflitos',fmt(sum.conf)],['IDs atribuídos',fmt(data.applied)]]){
@@ -39,7 +49,7 @@ function render(){
  $('bar').replaceChildren();for(const [n,cls] of [[sum.ex,'exact'],[sum.wi,'window'],[sum.rest,'rest']]){let e=node('div',undefined,cls);e.style.width=(sum.eligible?100*n/sum.eligible:0)+'%';$('bar').append(e)}
  $('meta').textContent=data.run_id+' | '+data.group+' | '+data.completed+'/'+data.planned+' blocos processados | '+data.missing_pa+' blocos PA ausentes | '+blocks.length+' blocos no filtro';
 }
-function valid(d){return d&&d.version==='sia_identity_probe_v1'&&d.source_scope==='LOCAL_UNVERIFIED'&&Array.isArray(d.blocks)&&d.applied===0&&d.blocks.every(b=>/^[A-Z]{2}$/.test(b.uf)&&/^[0-9]{6}$/.test(b.competencia)&&Number.isSafeInteger(b.registros)&&b.registros>=0&&b.situacoes&&Object.values(b.situacoes).every(x=>Number.isSafeInteger(x)&&x>=0)&&Object.values(b.situacoes).reduce((a,x)=>a+x,0)===b.registros)}
+function valid(d){return d&&['sia_identity_probe_v1','sia_identity_probe_v2'].includes(d.version)&&d.source_scope==='LOCAL_UNVERIFIED'&&Array.isArray(d.blocks)&&d.applied===0&&d.blocks.every(b=>/^[A-Z]{2}$/.test(b.uf)&&/^[0-9]{6}$/.test(b.competencia)&&Number.isSafeInteger(b.registros)&&b.registros>=0&&b.situacoes&&Object.values(b.situacoes).every(x=>Number.isSafeInteger(x)&&x>=0)&&Object.values(b.situacoes).reduce((a,x)=>a+x,0)===b.registros)}
 $('file').addEventListener('change',async()=>{try{const d=JSON.parse(await $('file').files[0].text());if(!valid(d))throw Error('Relatório incompatível ou contabilidade inválida.');data=d;$('uf').replaceChildren(new Option('Todas',''));for(const u of [...new Set(d.blocks.map(b=>b.uf))].sort())$('uf').append(new Option(u,u));$('error').textContent='';render()}catch(e){$('error').textContent=e.message}});
 for(const id of ['uf','lo','hi'])$(id).addEventListener('change',render);
 </script></body></html>
