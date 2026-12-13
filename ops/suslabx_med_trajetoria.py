@@ -45,7 +45,7 @@ def conn(a,folder):
     c=duckdb.connect();c.execute('SET threads=1');c.execute('SET preserve_insertion_order=false');c.execute('SET memory_limit='+lit(a.memory));c.execute('SET temp_directory='+lit(folder));return c
 
 def export(c,p,sql):
-    p=Path(p);c.execute(f'COPY ({sql}) TO {lit(p)} (FORMAT PARQUET,COMPRESSION ZSTD)');return int(c.execute('SELECT count(*) FROM '+rq([p])).fetchone()[0])
+    p=Path(p);c.execute(f'COPY ({sql}) TO {lit(p)} (FORMAT PARQUET,COMPRESSION ZSTD)').fetchall();return int(c.execute('SELECT count(*) FROM '+rq([p])).fetchall()[0][0])
 def rows(c,sql):
     cur=c.execute(sql);cols=[d[0] for d in cur.description];return [dict(zip(cols,r)) for r in cur.fetchall()]
 def valid_auth(col): return f"coalesce(regexp_full_match({col},'[0-9]{{1,15}}') AND regexp_matches({col},'[1-9]'),false)"
@@ -157,7 +157,7 @@ def monthly(c,temp,b,src):
      count(DISTINCT ap_dtinic) FILTER(WHERE nullif(trim(ap_dtinic),'') IS NOT NULL) datas_inicio,
      count(DISTINCT ap_dtfim) FILTER(WHERE nullif(trim(ap_dtfim),'') IS NOT NULL) datas_fim
      FROM {ap} WHERE ap_autoriz IN (SELECT auth FROM pa) GROUP BY 1""")
-    if c.execute('SELECT count(*) FROM pa FULL JOIN rm USING(auth) WHERE pa.n IS DISTINCT FROM rm.nref').fetchone()[0]:raise RuntimeError('PA/referencias: grain mismatch')
+    if c.execute('SELECT count(*) FROM pa FULL JOIN rm USING(auth) WHERE pa.n IS DISTINCT FROM rm.nref').fetchall()[0][0]:raise RuntimeError('PA/referencias: grain mismatch')
     n=export(c,temp/'mensal.parquet',f"""SELECT {lit(uf)} uf,{m} m,pa.*,reg.regimen,reg.dose_pattern,am.* EXCLUDE(auth),
        rm.ref_min,rm.ref_max,rm.exact_ref,rm.temporal_ref,rm.conflict,rm.d1,rm.d2,rm.strict_n,rm.del_n,
        {str(full).lower()} full_window,{str(allowed).lower()} del_audit
@@ -319,7 +319,7 @@ def candidate_stage(c,temp,a,uf,z,ep_path,au_path):
       WHERE r.rn<={a.max_candidates}""")
     cov=rows(c,'SELECT known,count(*) episodios,sum(n)::BIGINT registros,count(*) FILTER(WHERE in_block) in_block,count(*) FILTER(WHERE retained) retained,count(*) FILTER(WHERE ncand>0) com_cand,count(*) FILTER(WHERE ncand>'+str(a.max_candidates)+') truncados FROM '+rq([temp/'targets.parquet'])+' GROUP BY known ORDER BY known')
     counts=rows(c,'SELECT y,count(*) pares FROM '+rq([temp/'pairs.parquet'])+' GROUP BY y ORDER BY y')
-    return {'uf':uf,'split':z,'pares':n,'cobertura':cov,'classes':counts,'ancoras':c.execute('SELECT count(*) FROM known_refs').fetchone()[0]}
+    return {'uf':uf,'split':z,'pares':n,'cobertura':cov,'classes':counts,'ancoras':c.execute('SELECT count(*) FROM known_refs').fetchall()[0][0]}
 
 # Model scoring, rule evaluation, open-set calibration. Scores are rankings, not probabilities of identity.
 def wilson(x,n,z=1.959963984540054):
@@ -471,8 +471,8 @@ def selftest(a):
             # Synthetic forced fold covers both identities and tests key/feature SQL.
             c.execute('CREATE TEMP TABLE aa AS SELECT *,1 AS nu_fs FROM '+rq([out/'episodios.parquet'])+' WHERE ref IS NOT NULL AND m0<='+str(mi(202406)))
             c.execute('CREATE TEMP TABLE tt AS SELECT * FROM '+rq([out/'episodios.parquet'])+' WHERE m0='+str(mi(202407)))
-            c.execute('CREATE TEMP TABLE kk AS '+keys_sql('aa','ref',False));assert c.execute('SELECT count(*) FROM kk').fetchone()[0]>0
-            c.execute('CREATE TEMP TABLE tk AS '+keys_sql('tt','eid',True));assert c.execute('SELECT count(*) FROM tk').fetchone()[0]>0
+            c.execute('CREATE TEMP TABLE kk AS '+keys_sql('aa','ref',False));assert c.execute('SELECT count(*) FROM kk').fetchall()[0][0]>0
+            c.execute('CREATE TEMP TABLE tk AS '+keys_sql('tt','eid',True));assert c.execute('SELECT count(*) FROM tk').fetchall()[0][0]>0
             c.execute('CREATE TEMP VIEW p AS SELECT *,1 AS ne,2.0 AS gap_avg,1.0 AS gap_sd,0.0 AS change_avg FROM aa')
             c.execute('CREATE TEMP TABLE r AS SELECT 5 AS routes,5 AS nkeys,1 AS rarity,1 AS ncand')
             c.execute('CREATE TEMP TABLE fl AS SELECT 2 AS n,3 AS total')
