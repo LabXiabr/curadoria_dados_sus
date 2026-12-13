@@ -221,10 +221,10 @@ def keys_sql(table,idcol,year_expand,restrict=False):
     # Keys from full sets; 3 stable sorted elements per list are a recall/cost compromise.
     birth='CAST(floor((blo+bhi)/24.0) AS INTEGER)'
     core=f"SELECT {idcol} id,sx,{birth} byear,first_mun,last_mun,first_cnes,last_cnes,meds,cids,regimens,flows FROM {table} WHERE sx IN (1,2) AND blo IS NOT NULL AND bhi IS NOT NULL"
-    variants=[("MC","x||':'||y","unnest(list_distinct(list_filter([first_mun,last_mun],x->x IS NOT NULL))) AS t(x),unnest(list_distinct(list_filter([first_cnes,last_cnes],x->x IS NOT NULL))) AS u(y)"),
-        ("MD","x||':'||y","unnest(list_distinct(list_filter([first_mun,last_mun],x->x IS NOT NULL))) AS t(x),unnest(list_slice(meds,1,3)) AS u(y)"),
-        ("CD","x||':'||y","unnest(list_distinct(list_filter([first_cnes,last_cnes],x->x IS NOT NULL))) AS t(x),unnest(list_slice(cids,1,3)) AS u(y)"),
-        ("CM","x||':'||y","unnest(list_distinct(list_filter([first_cnes,last_cnes],x->x IS NOT NULL))) AS t(x),unnest(list_slice(meds,1,3)) AS u(y)"),
+    variants=[("MC","x||':'||y","unnest(list_distinct(list_filter([first_mun,last_mun],lambda x: x IS NOT NULL))) AS t(x),unnest(list_distinct(list_filter([first_cnes,last_cnes],lambda x: x IS NOT NULL))) AS u(y)"),
+        ("MD","x||':'||y","unnest(list_distinct(list_filter([first_mun,last_mun],lambda x: x IS NOT NULL))) AS t(x),unnest(list_slice(meds,1,3)) AS u(y)"),
+        ("CD","x||':'||y","unnest(list_distinct(list_filter([first_cnes,last_cnes],lambda x: x IS NOT NULL))) AS t(x),unnest(list_slice(cids,1,3)) AS u(y)"),
+        ("CM","x||':'||y","unnest(list_distinct(list_filter([first_cnes,last_cnes],lambda x: x IS NOT NULL))) AS t(x),unnest(list_slice(meds,1,3)) AS u(y)"),
         ("FR","x||':'||y","unnest(list_slice(flows,1,3)) AS t(x),unnest(list_slice(regimens,1,3)) AS u(y)")]
     parts=[]
     for route,expr,join in variants:
