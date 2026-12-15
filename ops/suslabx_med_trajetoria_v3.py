@@ -73,10 +73,9 @@ def previous_targets(a):
     p2=[a.v2/"private"/("pairs_"+k)/"targets.parquet" for k in sorted(v2.fold_specs())]
     return p1,p2
 
-def checked_input(p,run):
+def checked_input(p,digest):
     mark=readj(p.parent/"done.json")
-    manifest=readj(run/"manifest.json")
-    if mark["digest"]!=manifest["digest"] or p.name not in mark["files"] or mark["files"][p.name]!=p.stat().st_size:
+    if mark["digest"]!=digest or p.name not in mark["files"] or mark["files"][p.name]!=p.stat().st_size:
         raise RuntimeError("invalid source checkpoint: "+str(p))
     st=p.stat()
     return (str(p),st.st_size,st.st_mtime_ns)
@@ -128,6 +127,20 @@ def dev_sample(c,temp,a,k):
     lo,hi=(0,50) if z.startswith("FIT") else (50,70) if z=="GATE" else (70,100)
     where=f"hash('v3_dev_person:'||e.ref)%100 BETWEEN {lo} AND {hi-1} AND NOT EXISTS (SELECT 1 FROM held h WHERE h.ref=e.ref)"
     return cohort(c,temp/"targets.parquet",p,source_path(a,p["target"],u),audit_path(a,p["target"]),where,a.target_groups,a.per_group)
+
+
+def audit_cohorts(c,temp,a):
+    held=a.private/"reserve"/"heldout.parquet"
+    c.execute("CREATE TEMP VIEW held AS SELECT * FROM "+rq([held]))
+    c.execute("CREATE TEMP TABLE role_refs(ref VARCHAR,role VARCHAR)")
+    for z,role in (("FIT_A","FIT"),("FIT_B","FIT"),("FIT_C","FIT"),("GATE","GATE"),("CAL","CAL")):
+        paths=[a.private/f"sample_{z}_{u}"/"targets.parquet" for u in UFS]
+        c.execute(f"INSERT INTO role_refs SELECT DISTINCT ref,{lit(role)} FROM {rq(paths)}")
+    overlap=c.execute("SELECT count(*) FROM role_refs JOIN held USING(ref)").fetchall()[0][0]
+    mixed=c.execute("SELECT count(*) FROM (SELECT ref FROM role_refs GROUP BY ref HAVING count(DISTINCT role)>1)").fetchall()[0][0]
+    if overlap or mixed:raise RuntimeError("supervised cohort intersection")
+    return {"development_roles":rows(c,"SELECT role,count(DISTINCT ref) tokens FROM role_refs GROUP BY role ORDER BY role"),
+            "dev_test_overlap":int(overlap),"cross_role_overlap":int(mixed)}
 
 def sample_path(a,p):
     u,z=p["uf"],p["sample"]
@@ -183,26 +196,26 @@ def extra_features(cut):
 
 def candidate(c,temp,a,p,eps,ts,aa,ta,sample,held):
     z=p["split"];u=p["uf"];real=z=="REAL";dev=z in DEVELOP
-    for nm,paths in (("ea",eps),("et",ts),("ga",aa),("gt",ta),("sample",[sample]),("held",[held])):
+    for nm,paths in (("ea",eps),("et",ts),("ga",aa),("gt",ta),("v3_sample",[sample]),("v3_held",[held])):
         c.execute(f"CREATE TEMP VIEW {nm} AS SELECT * FROM "+rq(paths))
     # Held-out target people are absent even as development distractors.
-    exclude="AND NOT EXISTS (SELECT 1 FROM held h WHERE h.ref=e.ref)" if dev else ""
+    exclude="AND NOT EXISTS (SELECT 1 FROM v3_held h WHERE h.ref=e.ref)" if dev else ""
     c.execute(f"""CREATE TEMP TABLE base_anc AS SELECT e.* FROM ea e JOIN ga g USING(ref)
        WHERE g.ok {exclude}""")
     c.execute("CREATE TEMP TABLE historical_refs AS SELECT DISTINCT ref FROM base_anc")
-    mask="TRUE" if real else "NOT (ref IN (SELECT ref FROM sample WHERE ref IS NOT NULL) AND hash('v3_open:'||ref)%5=0)"
+    mask="TRUE" if real else "NOT (ref IN (SELECT ref FROM v3_sample WHERE ref IS NOT NULL) AND hash('v3_open:'||ref)%5=0)"
     c.execute(f"CREATE TEMP TABLE anc AS SELECT * FROM base_anc WHERE {mask}")
     c.execute("DROP TABLE base_anc")
     c.execute("CREATE TEMP TABLE known_refs AS SELECT DISTINCT ref FROM anc")
     if real:
         c.execute("""CREATE TEMP TABLE tar AS SELECT e.*,false AS known,'REAL' AS unknown_reason
-          FROM et e JOIN sample s USING(eid) WHERE e.estado='SEM_REFERENCIA'""")
+          FROM et e JOIN v3_sample s USING(eid) WHERE e.estado='SEM_REFERENCIA'""")
     else:
         c.execute("""CREATE TEMP TABLE tar AS SELECT e.*,k.ref IS NOT NULL AS known,
             CASE WHEN k.ref IS NOT NULL THEN 'KNOWN' WHEN h.ref IS NOT NULL THEN 'MASKED' ELSE 'NATURAL' END unknown_reason
-          FROM et e JOIN sample s ON e.eid=s.eid AND e.ref=s.ref
+          FROM et e JOIN v3_sample s ON e.eid=s.eid AND e.ref=s.ref
           LEFT JOIN known_refs k ON e.ref=k.ref LEFT JOIN historical_refs h ON e.ref=h.ref""")
-    expected=c.execute("SELECT count(*) FROM sample").fetchall()[0][0]
+    expected=c.execute("SELECT count(*) FROM v3_sample").fetchall()[0][0]
     actual=c.execute("SELECT count(*) FROM tar").fetchall()[0][0]
     if expected!=actual:raise RuntimeError("sample grain mismatch")
     c.execute("CREATE TEMP TABLE tk AS "+keys("tar","eid",True))
@@ -210,7 +223,7 @@ def candidate(c,temp,a,p,eps,ts,aa,ta,sample,held):
     broad="('MC','MD','CD','CM','FR')"
     c.execute(f"""CREATE TEMP TABLE kfreq AS SELECT chave,any_value(rota) rota,count(*)::BIGINT nf
        FROM ak GROUP BY chave HAVING count(*)<=CASE WHEN any_value(rota) IN {broad} THEN {a.broad_freq} ELSE {a.strong_freq} END""")
-    c.execute(f"""CREATE TEMP TABLE raw AS SELECT t.id eid,k.id ref,
+    c.execute(f"""CREATE TEMP TABLE cand_raw AS SELECT t.id eid,k.id ref,
        count(DISTINCT t.rota)::INTEGER routes,count(DISTINCT t.chave)::INTEGER nkeys,min(f.nf)::BIGINT rarity,
        count(DISTINCT t.rota) FILTER(WHERE t.rota NOT IN {broad})::INTEGER strong_routes,
        count(DISTINCT t.rota) FILTER(WHERE t.rota IN {broad})::INTEGER broad_routes,
@@ -219,12 +232,12 @@ def candidate(c,temp,a,p,eps,ts,aa,ta,sample,held):
     # Explicit coverage of the union before the clinical filter. Never count
     # an unscored/truncated candidate list as unique.
     c.execute("""CREATE TEMP TABLE raw_cov AS SELECT r.eid,count(*)::BIGINT raw_n,
-       coalesce(bool_or(r.ref=t.ref),false) in_block FROM raw r JOIN tar t USING(eid) GROUP BY r.eid""")
+       coalesce(bool_or(r.ref=t.ref),false) in_block FROM cand_raw r JOIN tar t USING(eid) GROUP BY r.eid""")
     c.execute("""CREATE TEMP TABLE bounds AS SELECT ref,max(blo) blo,min(bhi) bhi
-       FROM anc WHERE ref IN (SELECT ref FROM raw) GROUP BY ref""")
+       FROM anc WHERE ref IN (SELECT ref FROM cand_raw) GROUP BY ref""")
     c.execute("""CREATE TEMP TABLE compatible AS SELECT r.*,
        greatest(b.blo-t.bhi,t.blo-b.bhi,0) bg
-       FROM raw r JOIN bounds b USING(ref) JOIN tar t USING(eid)
+       FROM cand_raw r JOIN bounds b USING(ref) JOIN tar t USING(eid)
        WHERE greatest(b.blo-t.bhi,t.blo-b.bhi,0)<=6""")
     c.execute("""CREATE TEMP TABLE ranks AS WITH q AS
       (SELECT *,CASE WHEN bg<=2 AND (strong_rarity<=32 OR (broad_routes>=3 AND rarity<=16)) THEN 1
@@ -317,7 +330,7 @@ def train_rank(c,temp,a,uf):
             birth_gap,abs(gap_months-3),pre_rank,ref) hard_rn
             FROM {src} WHERE y=0)
             WHERE hard_rn<=6 OR hash('v3_neg:'||eid||ref)%100<3
-            ORDER BY hash('v3_cap:'||eid||ref),eid,ref LIMIT 260000""").fetchdf()
+            ORDER BY CASE WHEN hard_rn<=6 THEN 0 ELSE 1 END,hash('v3_cap:'||eid||ref),eid,ref LIMIT 260000""").fetchdf()
         details.append({"split":z,"positive":len(pos),"negative":len(neg)})
         frames.extend((pos,neg))
     d=pd.concat(frames,ignore_index=True);del frames
@@ -350,7 +363,7 @@ def score(c,temp,a,uf,z,with_gate):
     tar=pd.concat([tar,pd.DataFrame(cols,index=tar.index)],axis=1)
     if len(d):
         d.attrs["max_candidates"]=a.max_candidates
-        rr=d.loc[v2.rule_mask(d),["eid","ref"]]
+        rr=d.loc[v2.rule_mask(d)&(d.broad_routes>=3),["eid","ref"]]
         rr=rr.loc[~rr.eid.duplicated(keep=False)].set_index("eid")["ref"]
         tar["rule_ref"]=tar.eid.map(rr).astype("string")
         model_file=a.private/f"rank_{uf}"/"model.joblib"
@@ -468,7 +481,9 @@ def selftest(a):
     with tempfile.TemporaryDirectory(prefix="med_v3_test_") as folder:
         root=Path(folder);spill=root/"spill";spill.mkdir()
         with conn(a,spill) as c:
-            for name,ref,eid,auth,m in (("anc","a"*64,"a1","1",v2.mi(202306)),("tar","a"*64,"t1","2",v2.mi(202307))):
+            # Force a retained, known reference independent of DuckDB hash version.
+            ref=c.execute("SELECT lpad(i::VARCHAR,64,'a') FROM range(1,100) t(i) WHERE hash('v3_open:'||lpad(i::VARCHAR,64,'a'))%5<>0 ORDER BY i LIMIT 1").fetchall()[0][0]
+            for name,eid,auth,m in (("anc","a1","1",v2.mi(202306)),("tar","t1","2",v2.mi(202307))):
                 d=pd.DataFrame([dict(uf="GO",auth=auth,eid=eid,m0=m-2,m1=m,nm=3,n=6,n_am=3,
                   amin=40,amax=40,age_first=m-2,age_last=m,blo=m-490,bhi=m-480,sx=2,
                   meds=["0601010001","0601010002"],cids=["M059","I10"],muns=["123456"],cneses=["1234567"],
@@ -492,10 +507,10 @@ def selftest(a):
                 [root/"audit_anc"/"auditoria.parquet"],[root/"audit_tar"/"auditoria.parquet"],
                 root/"sample.parquet",root/"held.parquet")
             assert sum(r["episodios"] for r in result["cobertura"])==1
-            assert result["pares"] in (0,1)
+            assert result["pares"]==1 and any(x["y"]==1 and x["pares"]==1 for x in result["classes"])
             df=c.execute("SELECT * FROM "+rq([out/"pairs.parquet"])).fetchdf()
             assert set(FEATURES)<=set(df.columns)
-        # Exercise positive and masked target branches regardless of fixture hash.
+        # Verify the compound key construction separately.
         with conn(a,spill) as c:
             d=root/"force";d.mkdir()
             c.execute("CREATE TEMP VIEW xx AS SELECT * FROM "+rq([root/"anc.parquet"]))
@@ -545,11 +560,12 @@ def main():
     for per in periods:
         for u in UFS:paths2.update(source_path(a,per,u))
         paths2.update(audit_path(a,per))
-    stats=[checked_input(x,a.v1) for x in sorted(paths1)]+[checked_input(x,a.v2) for x in sorted(paths2)]
+    source_digests=[readj(r/"manifest.json")["digest"] for r in (a.v1,a.v2)]
+    stats=[checked_input(x,source_digests[0]) for x in sorted(paths1)]+[checked_input(x,source_digests[1]) for x in sorted(paths2)]
     # The manifest pins code, parameters, dependency versions and exact source
     # checkpoint metadata. Original sources are never modified.
     cfg={"version":VERSION,"code_sha256":v2.sha(Path(__file__)),"v2_module_blob":V2_BLOB,
-      "sources":stats,"source_manifests":[readj(r/"manifest.json")["digest"] for r in (a.v1,a.v2)],
+      "sources":stats,"source_manifests":source_digests,
       "source_final_sha256":[v2.sha(r/"reports"/"final.json") for r in (a.v1,a.v2)],
       "target_groups":a.target_groups,"per_group":a.per_group,"broad_freq":a.broad_freq,"strong_freq":a.strong_freq,
       "max_candidates":a.max_candidates,"target_precision":a.target_precision,"max_unknown":a.max_unknown,"min_groups":a.min_groups,
@@ -560,7 +576,7 @@ def main():
     dev=[z+"_"+u for u in UFS for z in DEVELOP];ev=[z+"_"+u for u in UFS for z in EVAL]
     gkeys=[z+"_"+u for u in UFS for z in ("GATE","GATE_GAP","GATE_LONG")]
     calkeys=[z+"_"+u for u in UFS for z in ("CAL","CAL_GAP")]
-    total=1+len(skeys)+len(dev)+2+len(gkeys)+2+len(calkeys)+1+len(ev)*2+1
+    total=1+len(skeys)+1+len(dev)+2+len(gkeys)+2+len(calkeys)+1+len(ev)*2+1
     log(f"PLAN {len(stats)} existing inputs verified; {len(periods)} V2 periods; {total} new checkpoints; no native ETL")
     if a.plan_only:return
     selftest(a)
@@ -579,6 +595,9 @@ def main():
         # Store only aggregate cohort counts. Do not expose held-out performance
         # or alter the predeclared model after examining TEST.
         phase(a,"samples",skeys,lambda k:commit_task(a,"sample_"+k,lambda c,t:dev_sample(c,t,a,k)))
+        ca=commit_task(a,"cohort_audit",lambda c,t:audit_cohorts(c,t,a))
+        atomic(a.report/"coorte_auditoria.json",ca)
+        log("COHORT_DISJOINT_OK")
         held=a.private/"reserve"/"heldout.parquet"
         def pairs(k):
             p=a.plans[k];u=p["uf"];ap=p["anchor"];tp=p["target"]
