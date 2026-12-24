@@ -221,9 +221,13 @@ def sample_membership(a,plan,hist,samples):
         z=e.loadj(mark);need(z['fingerprint']==fp and z['stat']==b.stat(q),'membership checkpoint');return q
     db=g.connect(a,a.output/'spill')
     try:
-        o.map_table(db)
+        # Drain query results before changing registered relations (DuckDB).
+        df=pd.DataFrame(list(o.CID_MAP.items()),columns=['cid','pcdt'])
+        db.register('_map',df)
+        try:db.execute('CREATE TEMP TABLE cid_map AS SELECT * FROM _map').fetchall()
+        finally:db.unregister('_map')
         db.execute(f"CREATE TEMP TABLE target_pc AS SELECT t.eid,t.cids FROM {b.pq(tar)} t JOIN {b.pq(samples)} s ON t.eid=s.eid AND t.ref=s.ref")
-        db.execute('CREATE TEMP TABLE mapped AS '+o.pcsql('target_pc','eid'))
+        db.execute('CREATE TEMP TABLE mapped AS '+o.pcsql('target_pc','eid')).fetchall()
         b.copy(db,q,"SELECT t.eid,coalesce(p.pcdts,[]::VARCHAR[]) pcdts FROM target_pc t LEFT JOIN mapped p USING(eid)")
         need(db.execute('SELECT count(*),count(DISTINCT eid) FROM '+b.pq([q])).fetchone()==db.execute('SELECT count(*),count(*) FROM '+b.pq(samples)).fetchone(),'PCDT mapping grain')
         e.atomic(mark,dict(fingerprint=fp,stat=b.stat(q)));b.verify(src)
@@ -240,12 +244,12 @@ def audit_pilot(a,samples,fp):
         for i in range(2):
             nm=f'CAL_M{i:03d}';src=a.v4m/'private'/'samples'/f'CAL_{i:03d}.parquet';smk=e.loadj(src.with_suffix('.json'))
             need(smk['manifest']==ctx.msha and smk['stat']==b.stat(src),'pilot sample checkpoint')
-            new=samples[i];need(db.execute(f'SELECT count(*) FROM ((SELECT * FROM {b.pq([src])}) EXCEPT ALL SELECT * FROM {b.pq([new])})').fetchone()[0]==0,'pilot/new sample mismatch')
-            need(db.execute(f'SELECT count(*) FROM {b.pq([src])}').fetchone()[0]==db.execute(f'SELECT count(*) FROM {b.pq([new])}').fetchone()[0],'pilot/new group counts')
+            new=samples[i];need(db.execute(f'SELECT count(*) FROM ((SELECT * FROM {b.pq([src])}) EXCEPT ALL SELECT * FROM {b.pq([new])})').fetchall()[0][0]==0,'pilot/new sample mismatch')
+            need(db.execute(f'SELECT count(*) FROM {b.pq([src])}').fetchall()[0][0]==db.execute(f'SELECT count(*) FROM {b.pq([new])}').fetchall()[0][0],'pilot/new group counts')
             r=g.cached(ctx,a.v4m/'private'/'blocks'/nm/'result.joblib');need(r is not None and len(r)==10000,'missing pilot result')
             db.register('pilot_check',r[['eid','truth']])
             try:
-                need(db.execute(f'SELECT count(*) FROM pilot_check p JOIN {b.pq([new])} q ON p.eid=q.eid AND p.truth=q.ref').fetchone()[0]==len(r),'pilot result identity mismatch')
+                need(db.execute(f'SELECT count(*) FROM pilot_check p JOIN {b.pq([new])} q ON p.eid=q.eid AND p.truth=q.ref').fetchall()[0][0]==len(r),'pilot result identity mismatch')
             finally:db.unregister('pilot_check')
             parts.append(r);dst=a.p/'blocks'/nm/'result.joblib';dst.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
             cache=g.cached(a,dst)
@@ -319,7 +323,20 @@ def selftest():
     need(qrule(t,'VOTE3',.05).tolist()==[False,True,True,True],'majority')
     need(qrule(t,'VOTE5',.05).tolist()==[False,True,True,False],'unanimity')
     need(set(VIEWS['FULL5'])==set(p.RANKS) and all(set(x)<=set(p.RANKS) for x in VIEWS.values()),'ablation roster')
-    log('SELFTEST_OK V4Q: ablations and vote semantics')
+    # Regression: fully consume scalar results before register/unregister.
+    import duckdb
+    db=duckdb.connect()
+    try:
+        need(db.execute('SELECT count(*) FROM range(3)').fetchall()[0][0]==3,'scalar result')
+        db.register('probe',pd.DataFrame({'eid':[1,2],'truth':[3,4]}))
+        need(db.execute('SELECT count(*) FROM probe').fetchall()[0][0]==2,'registered count')
+        db.unregister('probe')
+        db.register('_map',pd.DataFrame({'cid':['A'],'pcdt':['P']}))
+        db.execute('CREATE TEMP TABLE cid_map AS SELECT * FROM _map').fetchall()
+        db.unregister('_map')
+        need(db.execute('SELECT count(*) FROM cid_map').fetchall()[0][0]==1,'mapping')
+    finally:db.close()
+    log('SELFTEST_OK V4Q: ablations, vote semantics and drained DuckDB results')
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--mode',choices=('GO','SP'));ap.add_argument('--output',type=Path)
     ap.add_argument('--go-extra',type=int,default=17324);ap.add_argument('--sp-groups',type=int,default=151598)
