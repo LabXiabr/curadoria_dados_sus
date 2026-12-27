@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 test "$(hostname -s)" = bureta
-REF=fcf63ef8de37006fa1dd317480fb40bc7b240226
+REF=76dd588c85236ac35c284ac3143c412e001ea826
 URL="https://raw.githubusercontent.com/LabXiabr/curadoria_dados_sus/$REF/ops"
 PY="$HOME/.venvs/suslabx-identidade/bin/python"
 DIR="$HOME/pid_v5b_distribuido_exec"
@@ -82,7 +82,7 @@ cat > SHA256SUMS <<'EOF'
 c7fe85ca9dcf1b93aeefdb59771491c414a178959dc5822b05769dc7b5b2695c  suslabx_pid_v5a_integral.py
 cc2d65c33c39b6ea429e0b51d035b023e94c4ae38184a04119e2872c5327594a  suslabx_pid_v5a_sp_fast.py
 1ec1080db828baf94b30891d15d5c550fd4f53ab40b48100fcd0697f15907215  suslabx_pid_v4d_suite.py
-96e3a3ec11b713ca298b4a24f3836c0273eef3c4a92c1eaa71594fea33bb16b1  suslabx_pid_v5b_overnight.py
+049e801dc2c8c8fae655b115f55358e5975f27364571276075bf67863055da1e  suslabx_pid_v5b_overnight.py
 3d1653af320150fcf36ef95041d0818becdc63aaf0e46186746863e6e3dd0818  suslabx_pid_v5b_distribuido.py
 EOF
 sha256sum -c SHA256SUMS
