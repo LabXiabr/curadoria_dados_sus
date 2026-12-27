@@ -231,13 +231,15 @@ def compare(db,left,right,keys):
         if col in keys:continue
         x='l.'+quote(col);y='r.'+quote(col)
         if typ in ('DOUBLE','FLOAT','REAL'):
-            ex.append(f'(({x} IS NULL) IS DISTINCT FROM ({y} IS NULL) OR (abs({x}-{y})>1e-8*(1+greatest(abs({x}),abs({y})) ))')
-            numeric.append(f'coalesce(max(abs({x}-{y})),0)')
+            # CASE also handles NULL and non-finite scores explicitly.
+            finite=f'isfinite({x}) AND isfinite({y})'
+            ex.append(f'(CASE WHEN {finite} THEN abs({x}-{y})>1e-8*(1+greatest(abs({x}),abs({y}))) ELSE {x} IS DISTINCT FROM {y} END)')
+            numeric.append(f'coalesce(max(CASE WHEN {finite} THEN abs({x}-{y}) ELSE 0 END),0)')
         else:ex.append(f'{x} IS DISTINCT FROM {y}')
     k=quote(keys[0]);using=','.join(quote(x) for x in keys)
     expr=' OR '.join([f'l.{k} IS NULL',f'r.{k} IS NULL']+ex)
     select='count(*),count(*) FILTER(WHERE '+expr+')'
-    if numeric:select+=',greatest('+','.join(numeric)+')'
+    if numeric:select+=','+(numeric[0] if len(numeric)==1 else 'greatest('+','.join(numeric)+')')
     rr=db.execute(f'SELECT {select} FROM {pq([left])} l FULL OUTER JOIN {pq([right])} r USING({using})').fetchone()
     return dict(old_rows=n1,new_rows=n2,differences=int(rr[1]),max_float_diff=float(rr[2] or 0) if numeric else 0.,
                 equivalent=bool(n1==n2==rr[0] and rr[1]==0))
