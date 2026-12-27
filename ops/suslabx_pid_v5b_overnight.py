@@ -386,7 +386,13 @@ def dev_load(a,uf,freeze,role):
                 ORDER BY hash('v5b_groups:'||truth),truth LIMIT {cap}""").fetchall()
             # Avoid opening a legacy reserve even though source already excluded it.
             held=ROOT/'med_traj_v3_go_sp_20261215/private/reserve/heldout.parquet'
-            need(db.execute(f'SELECT count(*) FROM chosen c JOIN {pq([held])} h ON c.truth=h.ref').fetchone()[0]==0,'V3 reserve in DEV')
+            if getattr(a,'dev_bundle_verified',False):
+                # The separate worker accepts only the content-hashed,
+                # source-filtered DEV bundle; the held list is never copied.
+                not_held='TRUE'
+            else:
+                need(db.execute(f'SELECT count(*) FROM chosen c JOIN {pq([held])} h ON c.truth=h.ref').fetchone()[0]==0,'V3 reserve in DEV')
+                not_held=f'NOT EXISTS(SELECT 1 FROM {pq([held])} h WHERE h.ref=f.ref)'
             targets=db.execute('SELECT * FROM chosen ORDER BY eid').fetchdf()
             if len(targets)==0:
                 log('DEV_EMPTY',uf,role,z);continue
@@ -400,7 +406,7 @@ def dev_load(a,uf,freeze,role):
                 {','.join(f'coalesce(try_cast(v.{k} AS DOUBLE),-1.) v3_{k}' for k in extra)}
                 FROM {pq([f])} f JOIN chosen c USING(eid)
                 LEFT JOIN {pq([vp])} v ON f.eid=v.eid AND f.ref=v.ref
-                WHERE {bucket('f.ref')}<90 AND NOT EXISTS(SELECT 1 FROM {pq([held])} h WHERE h.ref=f.ref)
+                WHERE {bucket('f.ref')}<90 AND {not_held}
                 ORDER BY f.eid,f.ref""").fetchdf()
             need(not p.duplicated(['eid','ref']).any(),'DEV pair grain')
             ep=pd.Index(targets.eid).get_indexer(p.eid);need((ep>=0).all(),'DEV target alignment')
@@ -732,6 +738,7 @@ def main():
     ap.add_argument('--min-free-gib',type=float,default=5)
     ap.add_argument('--max-rss-gib',type=float,default=25)
     ap.add_argument('--max-cache-gib',type=int,default=180)
+    ap.add_argument('--index-only',action='store_true',help='bureta: delegate DEV to separate worker')
     ap.add_argument('--self-test',action='store_true')
     ap.add_argument('--pack',type=Path)
     a=ap.parse_args()
@@ -780,6 +787,9 @@ def main():
         # SP index. Unspent phase time is available to later phases.
         for name,uf,fn,limit in [('GO_LONG','GO',long_phase,a.go_long_min),('SP_LONG','SP',long_phase,a.sp_long_min),
             ('GO_INDEX','GO',index_phase,a.go_index_min),('SP_INDEX','SP',index_phase,a.budget_min)]:
+            if a.index_only and fn==long_phase:
+                if phases.get(name,{}).get('status')!='COMPLETE_DEV':phases[name]={'status':'REMOTE_DEV_DELEGATED'}
+                continue
             report=phases.get(name,{})
             if report.get('status') in ('COMPLETE_DEV','BENCHMARK_PASS','LATE_STAGED'):continue
             a.deadline=min(overall,time.monotonic()+limit*60)
@@ -798,9 +808,11 @@ def main():
                 atomic(a.output/f'{uf}_{"long" if fn==long_phase else "indice"}_status.json',report)
                 status('V5B_RUNNING');gc.collect()
             log('PHASE_END',name,report['status'])
-        complete=all(phases.get(k,{}).get('status') in ('COMPLETE_DEV','BENCHMARK_PASS','LATE_STAGED') for k in ('GO_LONG','SP_LONG','GO_INDEX','SP_INDEX'))
+        wanted=('GO_INDEX','SP_INDEX') if a.index_only else ('GO_LONG','SP_LONG','GO_INDEX','SP_INDEX')
+        complete=all(phases.get(k,{}).get('status') in ('COMPLETE_DEV','BENCHMARK_PASS','LATE_STAGED') for k in wanted)
         v.verify(read(D4/'freeze.json')['block_stats'])
-        status('V5B_COMPLETE' if complete else 'V5B_PARTIAL')
+        prefix='V5B_INDEX_' if a.index_only else 'V5B_'
+        status(prefix+('COMPLETE' if complete else 'PARTIAL'))
         log('V5B_FINAL', 'COMPLETE' if complete else 'PARTIAL',round((time.monotonic()-a.start)/60,2))
 
 if __name__=='__main__':main()
