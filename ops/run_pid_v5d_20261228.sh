@@ -5,8 +5,8 @@ umask 077
 HOST="$(hostname -s)"
 DIR="$HOME/pid_v5b_distribuido_exec"
 ARQ=suslabx_pid_v5d_shamam.py
-REF=3fffff3d35d3625a18b337fe0c4bb0533d55ce12
-HASH=90dc51118cac3f0417c2260927d08bd27dc99cc46da4331b64c1823f03b846d4
+REF=51de4249e83e1d71655b0a6046e1617578e50c42
+HASH=38b6516fa01b5a90e65446f46378044cd6d59359ff10adf6890640c532f6f3d8
 REMOTE=ferre@192.168.88.11
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 BUNDLE=/var/tmp/erlen_v5d_bundle_ferre
