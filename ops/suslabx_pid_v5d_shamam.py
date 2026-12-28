@@ -372,6 +372,10 @@ def retrieval(a,am,tm,AX,AW,AZ,TX,TW,TZ,white,masked,routes,k):
     azw=AZ@white if 'MAHAL' in routes else None;tzw=TZ@white if 'MAHAL' in routes else None
     AC=normalize(AX,copy=True).tocsr() if 'COUNT' in routes else None
     TC=normalize(TX,copy=True).tocsr() if 'COUNT' in routes else None
+    BC=AX.copy() if 'BINARY' in routes else None;BT=TX.copy() if 'BINARY' in routes else None
+    if BC is not None:
+        BC.data[:]=1;BT.data[:]=1
+        BC=normalize(BC,copy=False).tocsr();BT=normalize(BT,copy=False).tocsr()
     ay=birth_year(am);ty=birth_year(tm);asx=am.sx.to_numpy();tsx=tm.sx.to_numpy()
     alo=am.blo.to_numpy(float);ahi=am.bhi.to_numpy(float)
     tlo=tm.blo.to_numpy(float);thi=tm.bhi.to_numpy(float)
@@ -391,6 +395,7 @@ def retrieval(a,am,tm,AX,AW,AZ,TX,TW,TZ,white,masked,routes,k):
             pools[ii]=valid.sum(axis=0)
             for r in route_names:
                 if r=='COUNT':S=(AC[ix]@TC[ii].T).toarray()
+                elif r=='BINARY':S=(BC[ix]@BT[ii].T).toarray()
                 elif r=='TFIDF':S=(AW[ix]@TW[ii].T).toarray()
                 elif r=='MAHAL':
                     u=azw[ix];w=tzw[ii]
@@ -433,9 +438,9 @@ def pair_metric(A,B,ia,ib,rep,a):
     return np.concatenate(vals) if vals else np.empty((0,23),np.float32)
 METRICS=[f'{r}_{m}' for r in ('COUNT','TFIDF') for m in ('L1','L2','L3','LINF','COS','JACC','BOTH','OVERLAP')]+[f'SVD_{m}' for m in ('L1','L2','L3','LINF','COS','MAHAL','BOTH')]
 
-ROUTES=('COUNT','TFIDF','SVD32','SVD64','SVD128','MAHAL')
+ROUTES=('BINARY','COUNT','TFIDF','SVD32','SVD64','SVD128','MAHAL')
 TIERS=('GOLD','SCREEN','PRATA99','PRATA98')
-EXPS=('BASE_HGB','COUNT_HGB','TFIDF_HGB','RAW_MIX_HGB','SVD_HGB','SHAMAM_HGB','NO_IX_HGB','SHAMAM_RF','SHAMAM_ET','SHAMAM_LR','SHAMAM_ENS','SHAMAM_ARCHETYPE')
+EXPS=('BASE_HGB','COUNT_HGB','TFIDF_HGB','RAW_MIX_HGB','SVD_HGB','SHAMAM_HGB','NO_IX_HGB','SHAMAM_SELECT_HGB','SHAMAM_RF','SHAMAM_ET','SHAMAM_LR','SHAMAM_ENS','SHAMAM_ARCHETYPE')
 def lookup(ids,values):
     x=np.asarray(ids);values=np.asarray(values)
     i=np.searchsorted(x,values)
@@ -502,7 +507,7 @@ def pairs_for(a,db,folder,uf,z,reps,am,global_a,freeze,winners=None):
     # Greedy union selection ONLY on FIT, frozen before looking at GATE/CAL.
     if winners is None:
         winners=[];current=old
-        for family in (('COUNT','TFIDF'),('SVD32','SVD64','SVD128','MAHAL')):
+        for family in (('BINARY','COUNT','TFIDF'),('SVD32','SVD64','SVD128','MAHAL')):
             r=max(family,key=lambda r:(int(hits(np.union1d(current,keys[r]),n,truth,known,na).sum()),-ROUTES.index(r)))
             winners.append(r);current=np.union1d(current,keys[r])
     union=old
@@ -519,7 +524,7 @@ def pairs_for(a,db,folder,uf,z,reps,am,global_a,freeze,winners=None):
     base[present]=ox[baseidx[present]]
     del ox
     def val(df,col,ix):return df[col].to_numpy()[ix]
-    def delta(col):return np.nan_to_num(np.abs(val(am,col,ar).astype(float)-val(tm,col,ep).astype(float)),nan=-1).astype(np.float32)
+    def delta(col):return np.nan_to_num(np.abs(am[col].to_numpy(dtype=float,na_value=np.nan)[ar]-tm[col].to_numpy(dtype=float,na_value=np.nan)[ep]),nan=-1).astype(np.float32)
     gap=val(tm,'m0',ep).astype(float)-val(am,'m1',ar).astype(float)
     sx=(val(am,'sx',ar)==val(tm,'sx',ep))&np.isin(val(tm,'sx',ep),[1,2])
     birth=np.maximum(0,np.maximum(val(am,'blo',ar).astype(float)-val(tm,'bhi',ep).astype(float),val(tm,'blo',ep).astype(float)-val(am,'bhi',ar).astype(float)))
@@ -574,6 +579,28 @@ def experiment_mask(D,exp):
     if exp in ('COUNT_HGB','TFIDF_HGB','RAW_MIX_HGB'):return D['raw_mask']
     if exp=='SVD_HGB':return D['latent_mask']
     return np.ones(len(D['y']),bool)
+def cfs_greedy(X,y):
+    # CFS-style forward selection on FIT pairs only. Point-biserial
+    # relevance and absolute feature correlation penalize redundancy.
+    r=np.random.default_rng(238)
+    pos=np.flatnonzero(y);neg=np.flatnonzero(~y)
+    ii=np.r_[r.choice(pos,min(len(pos),6000),replace=False),r.choice(neg,min(len(neg),24000),replace=False)]
+    W=X[ii].astype(np.float64);std=W.std(axis=0)
+    valid=np.flatnonzero((std>1e-9)&np.isfinite(std))
+    if len(valid)<2:return valid
+    W=W[:,valid];W=(W-W.mean(axis=0))/std[valid]
+    yy=y[ii].astype(float);yy=(yy-yy.mean())/yy.std()
+    relevance=np.abs(W.T@yy/len(yy))
+    corr=np.abs(W.T@W/len(yy));np.fill_diagonal(corr,0)
+    current=[];avail=np.ones(len(valid),bool);r_sum=0.;c_sum=0.;last=0.
+    for _ in range(min(100,len(valid))):
+        k=len(current)+1
+        add=corr[current].sum(axis=0) if current else np.zeros(len(valid))
+        merit=(r_sum+relevance)/np.sqrt(k+2*(c_sum+add))
+        merit[~avail]=-1;j=int(np.argmax(merit))
+        if len(current)>=12 and merit[j]<=last+1e-5:break
+        last=float(merit[j]);current.append(j);avail[j]=False;r_sum+=float(relevance[j]);c_sum+=float(add[j])
+    return valid[current]
 def fit_rank(a,D,exp):
     sel=features(D,exp);mask=experiment_mask(D,exp)
     # Keep every positive, sample negatives deterministically to cap training.
@@ -582,6 +609,10 @@ def fit_rank(a,D,exp):
     if len(neg)>a.max_neg:neg=np.sort(rng.choice(neg,a.max_neg,replace=False))
     ix=np.sort(np.r_[pos,neg]);X=D['X'][np.ix_(ix,sel)];y=D['y'][ix]
     need(len(pos)>20 and len(neg)>20,'insufficient labelled pairs')
+    if exp=='SHAMAM_SELECT_HGB':
+        with threadpool_limits(limits=a.ml_threads):sub=cfs_greedy(X,y)
+        need(len(sub)>0,'empty selected feature set')
+        sel=sel[sub];X=X[:,sub]
     weights=np.where(y,1.,len(pos)/len(neg)).astype(np.float64)
     if exp.endswith('_RF'):m=RandomForestClassifier(n_estimators=120,max_depth=20,min_samples_leaf=5,max_features='sqrt',n_jobs=a.ml_threads,random_state=53)
     elif exp.endswith('_ET'):m=ExtraTreesClassifier(n_estimators=120,max_depth=22,min_samples_leaf=5,max_features='sqrt',n_jobs=a.ml_threads,random_state=53)
@@ -628,7 +659,7 @@ def top_table(D,p,exp=None):
         pool[g]=np.bincount(ep[ix],minlength=n)[g]<=8
     else:
         dual[g]=D['base'][lead]&(D['votes'][lead]>0);pool[g]=D['counts'][g]<=8
-    if exp=='SVD_HGB':clinical[:]=False
+    if exp in ('SVD_HGB','BASE_HGB'):clinical[:]=False
     # No implicit truncation; shortlist size is explicit. Strict policy is
     # evaluated at the same patient-level precision and prevalence criteria.
     return dict(gap=gap,score=score,margin=margin,hard=hard,good=good,clinical=clinical,dual=dual,pool=pool)
@@ -717,6 +748,8 @@ def worker(a,uf,lane):
                 else:
                     model=b.load_file(priv/(ex+'_model.joblib'),fp)
                     if model is None:model=fit_rank(a,D,ex);b.checkpoint_file(priv/(ex+'_model.joblib'),model,fp)
+                if ex!='SHAMAM_ENS':
+                    v.save_tsv(dest/(ex+'_atributos.tsv'),[dict(experiment=ex,feature=D['names'][int(i)]) for i in model[0]])
                 top=top_table(G,predict_rank(a,G,ex,model),ex)
                 ps=policies(G,top)
                 met,_=b.evaluation(uf,ex,'GATE_DEV',G,top,top['score'],ps)
@@ -765,7 +798,7 @@ def pack(a):
     if (a.output/'status.json').exists():paths.append(a.output/'status.json')
     for lane in SCENARIOS:
         d=a.output/lane
-        for name in ('representacoes.tsv','ranking.tsv','metricas_gate.tsv','metricas.tsv','pcdt.tsv','seletores.tsv','folds.tsv','freeze_dev.json',*(z+'_candidatos.tsv' for z in SCENARIOS[lane])):
+        for name in (*(ex+'_atributos.tsv' for ex in EXPS),'representacoes.tsv','ranking.tsv','metricas_gate.tsv','metricas.tsv','pcdt.tsv','seletores.tsv','folds.tsv','freeze_dev.json',*(z+'_candidatos.tsv' for z in SCENARIOS[lane])):
             p=d/name
             if p.is_file() and p.stat().st_size<=10*1024**2:paths.append(p)
         for name in ('amostragem.tsv','campos_nativos.tsv'):
@@ -806,6 +839,9 @@ def selftest(a):
         x=db.execute("SELECT "+pair_list('cids','cids','CID_CID_EP',True)+" FROM (SELECT ['A','B','C']::VARCHAR[] cids) e").fetchall()[0][0]
         need(len(x)==3,'co-occurrence SQL')
     finally:db.close()
+    yy=np.repeat([False,True],100);xx=np.column_stack([yy,yy,np.arange(200)%4,np.ones(200)]).astype(np.float32)
+    ix=cfs_greedy(xx,yy);need(0 in ix or 1 in ix,'CFS relevance')
+    need(3 not in ix,'CFS constant')
     log('SELFTEST_OK V5D: sparse distances, SVD, masked retrieval, native dummies and interactions')
 
 def main():
