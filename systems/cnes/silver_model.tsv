@@ -1,0 +1,50 @@
+layer	object	source_tables	grain	purpose
+dimension	dim_territorio	reference/municipio_contexto|reference/ra_df	1 row por menor territorio resolvido (municipio ou RA_DF)	Dimensao Silver conformada e larga para drill territorial; chave canonica co_territorio_key
+dimension	dim_estabelecimento	tb_estabelecimento	1 row per CO_CNES per official snapshot	Estabelecimento corrente; co_territorio_key referencia logicamente dim_territorio; atributos territoriais duplicados por conveniencia ad hoc
+fact	fact_estabelecimento_servico	rl_estab_serv_class	CO_CNES x servico x classificacao x snapshot	Oferta de servicos/classificacoes por estabelecimento
+fact	fact_estabelecimento_equipamento	rl_estab_equipamento	CO_CNES x equipamento x snapshot	Equipamentos existentes/em uso por estabelecimento
+fact	fact_estabelecimento_leito	rl_estab_complementar	CO_CNES x CO_LEITO x CO_TIPO_LEITO x snapshot	Leitos por estabelecimento; nao confundir com NU_LEITOS de instalacao fisica/SIPAC
+fact	fact_equipe	tb_equipe	1 row per equipe x snapshot	Cadastro de equipes
+bridge	bridge_estabelecimento_equipe_profissional	rl_estab_equipe_prof	CO_CNES x equipe x profissional x snapshot	Vinculo estabelecimento-equipe-profissional
+dimension	dim_profissional	tb_dados_profissional_sus	1 row por CO_PROFISSIONAL_SUS x snapshot	Cadastro de profissionais; CO_PROFISSIONAL_SUS validado como chave unica na competencia
+fact	fact_profissional_vinculo	tb_carga_horaria_sus	profissional x CO_UNIDADE x CBO/vinculo x snapshot	Carga horaria e vinculo do profissional com o estabelecimento
+dimension	dim_servico	tb_servico_especializado|tb_classificacao_servico	codigo de dominio	Dominio de servicos e classificacoes
+dimension	dim_equipamento	tb_equipamento|tb_tipo_equipamento	codigo de dominio	Dominio de equipamentos
+dimension	dim_tipo_estabelecimento	tb_tipo_estabelecimento	codigo de dominio	Dominio de tipo de estabelecimento
+dimension	dim_natureza_juridica	tb_natureza_juridica	codigo de dominio	Dominio de natureza juridica
+view	vw_estabelecimento_drill	dim_estabelecimento|dim_territorio	1 row por estabelecimento	Hierarquia territorial pronta para ROLLUP/GROUPING SETS no DuckDB
+view	vw_servico_drill	fact_estabelecimento_servico|vw_estabelecimento_drill	grain do fato de servico	Fato de servico enriquecido virtualmente com hierarquia territorial
+view	vw_equipamento_drill	fact_estabelecimento_equipamento|vw_estabelecimento_drill	grain do fato de equipamento	Fato de equipamento enriquecido virtualmente com hierarquia territorial
+view	vw_leito_drill	fact_estabelecimento_leito|vw_estabelecimento_drill	grain do fato de leito	Fato de leito enriquecido virtualmente com hierarquia territorial
+
+# layer_policy	territorio_hierarquia=Silver	views_semanticas=Silver	agregados_indicadores=Gold
+
+# key_policy	CO_UNIDADE=chave_relacional_interna_opaca	CO_CNES=identificador_cnes_publico_7d	facts_join_on=CO_UNIDADE	estabelecimento_territorio_join_on=co_territorio_key
+
+# referential_policy	Parquet_sem_FK_fisica	integridade=QC_pipeline	fact_CO_UNIDADE_to_dim_estabelecimento=hard_gate	dim_estabelecimento_to_dim_territorio=hard_gate
+
+# territorio_key	MUN:<IBGE7>=municipio	RA_DF:<IBGE11>=RA_resolvida	regra=menor_territorio_resolvido_com_seguranca
+
+# hierarchy_primary_drill	REGIAO>UF>MACRORREGIAO_SAUDE>REGIAO_SAUDE_DRILL>MUNICIPIO>RA_DF
+
+# hierarchy_keys	REGIAO:<co_regiao>	UF:<co_uf>	MACRO_SAUDE:<co_uf>:<co_macro>	REG_SAUDE:<co_uf>:<co_regiao_saude>	REG_SAUDE_DRILL:<co_uf>:<co_macro>:<co_regiao_saude>	MUN:<IBGE7>	RA_DF:<IBGE11>
+
+# health_hierarchy_semantics	REG_SAUDE=entidade_canonica_pode_cruzar_macrorregiao	REG_SAUDE_DRILL=caminho_hierarquico_estrito_dentro_da_macro	exemplo=Central_RO_cruza_Macro_I_e_II
+
+# hierarchy_alternative	MICRORREGIAO_IBGE	REGIAO_METROPOLITANA	DSEI	PNDR	TERRITORIO_CIDADANIA
+
+# denormalization_policy	dim_territorio=canonica	dim_estabelecimento=atributos_territoriais_largos_duplicados_para_conveniencia	facts=nao_duplicam_territorio
+
+# unidade_semantics	numeric13_suffix7=CO_CNES_observado	numeric13_prefix6=nao_autoritativo_para_territorio	non_numeric13=valor_legitimo_preservar_como_varchar
+
+# geography_policy	CO_MUNICIPIO_GESTOR=localidade_operacional_cnes_preservada	municipio_ibge=dim_territorio	DF_parent_municipio=5300108	DF_submunicipal=RA_DF_quando_resolvida
+
+# geography_resolution	fora_DF=municipio_IBGE	DF=bridge_localidade_cnes_ra_df+IBGE_Localidades_2022	co_ra_ibge=jamais_inferir_de_CO_UNIDADE
+
+# df_ra_source	IBGE_Localidades_do_Brasil_2022	codigo_RA=11_digitos	crosswalk=nome_normalizado+aliases_explicitos
+
+# professional_policy	dim_profissional=tb_dados_profissional_sus	fact_profissional_vinculo=tb_carga_horaria_sus	co_profissional_sus_key=CO_PROFISSIONAL_SUS	CO_PROFISSIONAL_SUS_unico_por_competencia=hard_gate
+
+# team_policy	co_ine_key=CO_EQUIPE	co_equipe_rel_key=CO_MUNICIPIO+CO_AREA+SEQ_EQUIPE
+
+# publication_policy	public=dim_estabelecimento|dim_tipo_estabelecimento|dim_natureza_juridica|dim_servico_especializado|dim_classificacao_servico|dim_equipamento|dim_tipo_equipamento|dim_leito|fact_estabelecimento_servico|fact_estabelecimento_equipamento|fact_estabelecimento_leito|fact_equipe|bridge_estabelecimento_equipe_profissional|dim_profissional|fact_profissional_vinculo	basis=registro_publico_SCNES

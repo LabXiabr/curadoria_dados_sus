@@ -26,3 +26,10 @@ logs/
 .idea/
 .DS_Store
 *~
+
+# Catálogo DuckDB gerado a partir do endpoint público
+sql/duckdb/generated/
+
+# Python
+__pycache__/
+*.py[cod]

@@ -1,0 +1,18 @@
+{
+  "manifest_entries": 192805,
+  "paired": 192735,
+  "excluded": 70,
+  "verified": 192735,
+  "verification": {
+    "ESTRUTURAL_OK": 168733,
+    "VAZIO_REVISAR": 973,
+    "ERRO": 23029
+  },
+  "sample_status": {
+    "RESTORE_PG_CONTEUDO_OK": 507,
+    "ERROR": 36
+  },
+  "automatic_drop": false,
+  "external_qc_required": true,
+  "full_content_equivalence_not_proven": true
+}

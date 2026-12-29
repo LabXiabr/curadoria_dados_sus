@@ -1,0 +1,2 @@
+manifest_entries	excluded_entries	paired_files	zero_rows	pg_data_bytes	pg_index_bytes	pg_total_bytes	pq_bytes	pq_allocated_bytes	pq_footer_rows	reduction_total_pct	reduction_data_pct	factor_total	factor_data	pg_total_bytes_per_row	pq_bytes_per_row
+192805	70	192735	973	5541874769920	9396224	5541884166144	322521954203	322932310016	18689313609	94.180283	94.180274	17.182967	17.182938	296.526897	17.257025

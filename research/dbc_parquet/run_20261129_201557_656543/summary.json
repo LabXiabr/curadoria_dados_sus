@@ -1,0 +1,39 @@
+{
+  "objects": 2395,
+  "selected": 2395,
+  "processed": 2395,
+  "status": {
+    "SKIP_OK": 355,
+    "ERROR": 3,
+    "STAGING_OK": 2037
+  },
+  "unprocessed": 0,
+  "plan_counts": {
+    "PLANEJADO": 2397,
+    "NOME_INVALIDO": 44,
+    "ABO_ADIADO": 1620
+  },
+  "zero_rows": 1152,
+  "encoding_review": 294,
+  "rows": 2323510909,
+  "elapsed_seconds": 19625.000995,
+  "bytes": {
+    "dbc_bytes": 78893587099,
+    "dbf_bytes": 925580925771,
+    "csv_bytes": 1344461957420,
+    "parquet_bytes": 33887450772
+  },
+  "publication": "STAGING_ONLY",
+  "complete_local_selection": false,
+  "limited": false,
+  "ftp_currentness": "NOT_VERIFIED",
+  "by_converter": {
+    "fast": {
+      "ERROR": 3,
+      "STAGING_OK": 2037
+    },
+    "strict_v1": {
+      "SKIP_OK": 355
+    }
+  }
+}
