@@ -1,0 +1,50 @@
+{
+  "timestamp_utc": "2026-11-29T03:37:49.545535+00:00",
+  "sources": [
+    {
+      "scope": "RESTANTES",
+      "run": "restantes_20261128_193624_188062",
+      "manifest": "parquet_results.tsv",
+      "sha256": "6af3e941a4079b19d61a0c91680985512b8a047a7022df62dcd77f8a6b236ac6",
+      "rows": 115702
+    },
+    {
+      "scope": "SIA",
+      "run": "sia_stage3_sia_persist_20261124_154457",
+      "manifest": "sia_parquet_results.tsv",
+      "sha256": "78f825ed49b795c07b3638eb323df70a20fd1c46f22c9ce23d1514b16c672201",
+      "rows": 54074
+    },
+    {
+      "scope": "SIH",
+      "run": "20261115_224901",
+      "manifest": "sih_parquet_results.tsv",
+      "sha256": "309d310f3d6c1e8186b267c93d9f54a6c21d691108ed7f77021000b55b94adf3",
+      "rows": 23029
+    }
+  ],
+  "postgresql": {
+    "bureta": {
+      "server_version": "15.17 (Debian 15.17-1.pgdg13+1)",
+      "database_bytes": 2846535998823,
+      "measured_utc": "2026-11-29T03:16:03.658155+00:00"
+    },
+    "pipeta": {
+      "server_version": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "database_bytes": 3614949096471,
+      "measured_utc": "2026-11-29T03:16:24.706144+00:00"
+    }
+  },
+  "python": "3.12.3",
+  "pyarrow": "26.0.1",
+  "duckdb": "1.5.5",
+  "psycopg": "3.3.9",
+  "machine": "x86_64",
+  "cpu_count": 12,
+  "jobs": 4,
+  "measurement": "pg_table_size includes heap, TOAST and auxiliary forks; pg_indexes_size separately; pg_total_relation_size = sum. Parquet file apparent bytes and allocated st_blocks*512. Only paired, unambiguous manifest entries with matching footer counts. Sizes measured live, not original migration date. DB total is context only; no WAL or shared catalog assigned to tables.",
+  "limitations": "Manifest scope only; excluded missing SQL not represented by successful export manifests. No external CQ or full live PG content equality implied. No deletion authorization.",
+  "sample": "Deterministic smallest, median and largest nonempty file per system/series/subsystem/service; no cold-cache guarantee.",
+  "git_source": "9e4d91443df1cc86274cd2db15bebe3caf6706a2",
+  "script_sha256": "72919cdc765a7a409b52b5edbd5577622fd827b2baee6289475f68515359dc2b"
+}
