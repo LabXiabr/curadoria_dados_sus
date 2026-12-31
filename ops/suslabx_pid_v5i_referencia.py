@@ -2,7 +2,7 @@
 """V5I: aggregate longitudinal census, administrative-reference QC, temporal
 authorization audit, and frozen DEV route ablation. No production writes.
 All row-level sidecars remain private on the authorized hosts."""
-import argparse, csv, hashlib, json, math, os, re, shutil, socket, subprocess, tarfile, time
+import argparse, csv, hashlib, itertools, json, math, os, re, shutil, socket, subprocess, tarfile, time
 from pathlib import Path
 from collections import defaultdict
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ G_PIN='ebd777f35ce113cc277cf1dfa62861313ce4023ad659e9b0165845fc59a099c7'
 H_PIN='d240d5331114a5afa954d7d2d484c00ea146a4ecd209f54bee959901a8d0265f'
 V2=f.ROOT/'med_traj_v2_go_sp_20261213'
 V3=f.ROOT/'med_traj_v3_go_sp_20261215'
-REMOTE='/var/tmp/erlen_v5i_bureta_ferre'
+REMOTE='/var/tmp/erlen_v5i1_bureta_ferre'
 CLASSES=('ORIGINAL','C','M','G','S','U')
 ROUTES=('MC','MD','CD','CM','FR','MRG','CRG','MDO','CDO','MMC','CMC','FCD','RGD')
 BUCKETS=64
@@ -26,8 +26,13 @@ QC_MIN_MONTHS=2
 AP_FIELDS=('ap_autoriz','ap_cmp','ap_mvm','ap_gestao','ap_pripal','ap_cidpri','ap_cidsec','ap_sexo','ap_coidade','ap_idade','ap_munpcn','ap_ufmun','ap_coduni','ap_dtinic','ap_dtfim')
 PA_FIELDS=('pa_autoriz','pa_cmp','pa_mvm','pa_gestao','pa_proc_id','pa_cidpri','pa_cidsec','pa_sexo','pa_idade','pa_munpcn','pa_ufmun','pa_coduni','pa_docorig')
 def guard(a):
-    f.guard(a)
-    if a.mode!='self-test' and shutil.disk_usage(a.output).free<180*10**9:
+    mode=a.mode
+    try:
+        if getattr(a,'fixture',False):a.mode='self-test'
+        elif mode in ('iq-recent','routes'):a.mode='iq'
+        f.guard(a)
+    finally:a.mode=mode
+    if a.mode!='self-test' and not getattr(a,'fixture',False) and shutil.disk_usage(a.output).free<180*10**9:
         raise f.Stop('NVMe: 120GB reserve + 60GB spill')
 def con(a):
     db=f.con(a);run(db,"SET max_temp_directory_size='60GB'");return db
@@ -169,7 +174,7 @@ def month_job(a,db,root,u,c,names,folder,devrefs):
               count(*) FILTER(WHERE chave_avaliada)::BIGINT chaves_avaliadas,
               count(*) FILTER(WHERE chave_avaliada AND conflito_chave)::BIGINT conflitos,
               count(*) FILTER(WHERE cmp IS DISTINCT FROM competencia)::BIGINT divergencia_comp
-              FROM obs GROUP BY ALL""")
+              FROM obs GROUP BY uf,competencia,sub,pcdt,procgrp,classe_base,classe_experimental""")
         need(sum(x['registros'] for x in rs)==n,'class census conservation');counts.extend(rs)
         if c>='202311':
             ad=private(a.output/'private/adj'/u/c)
@@ -191,11 +196,7 @@ def month_job(a,db,root,u,c,names,folder,devrefs):
     finish_mark(mark,fp,paths+adj,profiles=[str(p) for p in paths if p.suffix=='.parquet'],adj=[str(p) for p in adj],counts=counts)
     return rd(mark)
 def digest_info(paths):return {p.name:dict(size=p.stat().st_size,sha256=h(p)) for p in paths}
-def source(a):
-    root,months,inv=inputs(a)
-    bind(a.output/'manifest.json',dict(code=h(__file__),parent_run=a.parent_run,parent_G=h(G/'manifest.json'),parent_H=h(H/'manifest.json'),scope='ALL_AVAILABLE_2008_2026',source=str(root)))
-    db=con(a);units=defaultdict(list)
-    for u,c in months:units[(u,c[:4])].append(c)
+def dev_selection(a,db):
     # Only public previous DEV samples, no sealed TEST labels.
     samples=[V3/'private'/f'sample_{z}_{u}'/'targets.parquet' for z in ('GATE','CAL') for u in ('GO','SP')]
     need(all(p.is_file() for p in samples),'DEV samples missing')
@@ -204,10 +205,19 @@ def source(a):
     a.devfp=digest([st(p) for p in samples+[held]])
     run(db,f"""CREATE TEMP TABLE devrefs AS SELECT DISTINCT s.ref FROM {pq(samples)} s
        WHERE hash('v4g_person_20261222:'||s.ref)%100<90 AND NOT EXISTS (SELECT 1 FROM {pq([held])} h WHERE h.ref=s.ref)""")
+    return samples,held
+def source(a):
+    recent_only=a.mode=='recent'
+    root,months,inv=inputs(a)
+    bind(a.output/'manifest.json',dict(code=h(__file__),parent_run=a.parent_run,parent_G=h(G/'manifest.json'),parent_H=h(H/'manifest.json'),scope='ALL_AVAILABLE_2008_2026',source=str(root)))
+    db=con(a);units=defaultdict(list)
+    for u,c in months:
+        if not recent_only or c>='202301':units[(u,c[:4])].append(c)
+    samples,held=dev_selection(a,db)
     atomic(a.output/'inventory.json',dict(months=[dict(uf=u,comp=c,subs=sorted(s for s,v in fs.items() if v)) for (u,c),fs in sorted(inv.items())]))
     ready=private(a.output/'ready');bundle=private(a.output/'bundles');done=0
     try:
-      for (u,y),cs in sorted(units.items(),key=lambda j:(-int(j[0][1]),j[0][0])):
+      for (u,y),cs in sorted(units.items(),key=lambda j:(-int(j[0][1]),0 if j[0][0] in ('GO','SP') else 1,j[0][0])):
         guard(a);key=u+'_'+y;out=private(bundle/key);m=ready/(key+'.json')
         fp=digest([h(__file__),u,y,[(c,months[u,c]) for c in sorted(cs)], [st(p) for p in samples+[held]]])
         if m.exists():
@@ -259,12 +269,13 @@ def source(a):
         shutil.rmtree(sh)  # Only completed, owned V5I year shards.
         done+=1;log('I1_YEAR_DONE',key,done,len(units),n1)
         if done%16==0:report_source(a)
+
       need(done==len(units),'I1 coverage')
       report_source(a)
       with (a.output/'distribuicoes.tsv').open() as px:boxes(a,list(csv.DictReader(px,delimiter='\t')))
-      atomic(a.output/'I1_DONE.json',dict(code=h(__file__),parent_run=a.parent_run,units=done))
-      route_prepare(a,db)
-      complete(a,'I1_COMPLETE',units_done=done,units_planned=len(units),route_inputs_ready=True)
+      marker='I1_RECENT_DONE.json' if recent_only else 'I1_DONE.json'
+      atomic(a.output/marker,dict(code=h(__file__),parent_run=a.parent_run,units=done))
+      complete(a,'I1_RECENT_COMPLETE' if recent_only else 'I1_COMPLETE',units_done=done,units_planned=len(units))
     finally:
         try:report_source(a)
         finally:db.close()
@@ -325,6 +336,7 @@ def qc_profile(db,folder,bucket,refpaths,cohortpaths,a,fp):
        {summed()} FROM {r} GROUP BY pid,ano""")
     run(db,'CREATE OR REPLACE TEMP TABLE yq AS '+qc_expr('ry'))
     scopes={'HIST_2008_2026':"TRUE",'HIST_2015_2026':"ano>='2015'",'REFERENCIA_2015_2024':"ano BETWEEN '2015' AND '2024'"}
+    if a.mode=='iq-recent':scopes={'RECENTE_2023_2026':"TRUE"}
     history=[]
     for name,where in scopes.items():
         guard(a)
@@ -349,7 +361,7 @@ def qc_profile(db,folder,bucket,refpaths,cohortpaths,a,fp):
                      FROM {c} c JOIN yq q USING(pid,ano) GROUP BY ALL""")
     hrows=query(db,f"""SELECT q.escopo,c.uf,c.ano,c.sub,c.pcdt,c.procgrp,q.ref_qc,{cols}
                      FROM {c} c JOIN {pq([hp])} q USING(pid)
-                     WHERE (escopo='HIST_2008_2026' OR (escopo='HIST_2015_2026' AND c.ano>='2015')
+                     WHERE (escopo IN ('RECENTE_2023_2026','HIST_2008_2026') OR (escopo='HIST_2015_2026' AND c.ano>='2015')
                        OR (escopo='REFERENCIA_2015_2024' AND c.ano BETWEEN '2015' AND '2024')) GROUP BY ALL""")
     nq=query(db,f"""SELECT 'ANUAL_NACIONAL' escopo,ano,ref_qc,count(*)::BIGINT pids,sum(n)::BIGINT registros,
                     count(*) FILTER(WHERE n_res_uf>1)::BIGINT residencia_multi_uf,
@@ -371,57 +383,138 @@ def report_quality(a):
                 for x,n in r.items():
                     if x not in keys0:agg[k][x]=agg[k].get(x,0)+n
         tsv(a.output/out,[agg[k] for k in sorted(agg)])
-def quality(a):
-    complete(a,'I2_WAIT_I1')
-    folders={}
-    while True:
-        guard(a)
-        s=ssh_text(f"find {REMOTE}/ready -maxdepth 1 -name '*.json' -printf '%f\\n' 2>/dev/null; echo __STATUS__; cat {REMOTE}/I1_DONE.json 2>/dev/null || true; echo __WORKER__; cat {REMOTE}/status.json 2>/dev/null || true")
-        ls,t=s.split('__STATUS__',1);t,ws=t.split('__WORKER__',1)
-        for name in sorted(set(ls.splitlines())):
-            if not re.fullmatch(r'[A-Z]{2}_20\d{2}\.json',name):continue
-            key=name[:-5]
-            if key not in folders:
-                folders[key]=pull_bundle(a,key)
-                complete(a,'I2_PULL',units_done=len(folders),active=key)
-        if t.strip():
-            p= json.loads(t);need(p['parent_run']==a.parent_run and p['code']==h(__file__),'I1 completion provenance')
-            if len(folders)<p['units']:
-                time.sleep(5);continue
-            need(len(folders)==p['units'],'I1 bundle coverage');break
-        if ws.strip():
-            sw=json.loads(ws)
-            if sw.get('run_id')==a.run_id:
-                need(sw.get('status') not in ('V5I_FAILED','V5I_BUDGET_STOP'),'I1 source stopped')
-        time.sleep(60)
+def cohort_summary(census,reference,destination,recent):
+    # Descriptive coverage screen, not a calibrated probability of identity.
+    kfields=('uf','ano','sub','pcdt','procgrp')
+    agg=defaultdict(lambda:[0,0,0,0])
+    scopes={'ANUAL_NACIONAL','RECENTE_2023_2026' if recent else 'HIST_2015_2026'}
+    with reference.open() as fp:
+        for r in csv.DictReader(fp,delimiter='\t'):
+            if r['escopo'] not in scopes:continue
+            k=tuple(r[x] for x in kfields)+(r['escopo'],)
+            n=int(r['registros']);v=agg[k]
+            v[0]+=n
+            if r['ref_qc']=='CONSISTENTE_OBSERVADA':v[1]+=n
+            elif r['ref_qc']=='INCONSISTENTE_SINAL_FORTE':v[2]+=n
+            else:v[3]+=n
+    out=[]
+    with census.open() as fp:
+      for r in csv.DictReader(fp,delimiter='\t'):
+        if recent and r['ano']<'2023':continue
+        k=tuple(r[x] for x in kfields)
+        n=int(r['registros']);orig=int(r['base_ORIGINAL']);c=int(r['base_C'])
+        for scope in sorted(scopes):
+            if scope=='HIST_2015_2026' and r['ano']<'2015':continue
+            if r['sub']=='PA':
+                measured=consistent=strong=other=None
+                cat='PA_ADMIN_AUDITORIA_PENDENTE'
+            else:
+                measured,consistent,strong,other=agg[k+(scope,)]
+                need(measured==orig and consistent+strong+other==measured,'cohort original conservation '+str(k)+' '+scope)
+                cat=('PRIORIDADE_CQ_COBERTURA_ORIGINAL_80' if n and consistent/n>=.8 else
+                     'REVISAR_RECUPERACAO_C' if n and (orig+c)/n>=.8 else 'COBERTURA_ORIGINAL_INSUFICIENTE')
+            out.append(dict(**{x:r[x] for x in kfields},escopo=scope,registros=n,originais=orig,recuperaveis_C=c,
+                candidatos_M=int(r['exp_M']),grupos_G=int(r['exp_G']),episodios_S=int(r['exp_S']),isolados_U=int(r['exp_U']),
+                original_avaliado=measured,original_consistente=consistent,original_sinal_forte=strong,original_revisao_ou_curto=other,
+                pct_admin_condicional=100*(orig+c)/n if n else None,
+                pct_original_consistente=100*consistent/n if n and consistent is not None else None,
+                triagem=cat,homologado=False))
+    tsv(destination,out)
+    log('I2_COHORT_SCREEN',len(out),sum(r['triagem']=='PRIORIDADE_CQ_COBERTURA_ORIGINAL_80' for r in out))
+
+def make_cohort_report(a,work,recent):
+    p=private(a.output/'private')/('census_recent.tsv' if recent else 'census_full.tsv')
+    temp=p.with_suffix('.incoming')
+    subprocess.run(SCP+[f'bureta:{REMOTE}/resumo_uf_pcdt_ano.tsv',str(temp)],check=True,timeout=300)
+    os.replace(temp,p)
+    cohort_summary(p,work/'referencia_pcdt.tsv',a.output/('triagem_coortes_recente.tsv' if recent else 'triagem_coortes.tsv'),recent)
+
+def shard_input_year(a,db,y,folders):
+    # Work is incremental while the other host reads the native source. The
+    # exact same partitioned inputs are reused by the recent and full I2.
+    base=private(a.output/'private/year_sharded')/y
+    mark=base/'done.json'
     fp=digest([h(__file__),a.parent_run,[(k,h(v/'ready.json')) for k,v in sorted(folders.items())]])
-    bind(a.output/'manifest.json',dict(code=h(__file__),parent_run=a.parent_run,input_fp=fp,scope='ORIGINAL_APAC_ONLY'))
+    if reuse(mark,fp):return base
+    guard(a);tmp=base.with_name(y+'.tmp')
+    if tmp.exists():shutil.rmtree(tmp)
+    tmp.mkdir(mode=0o700)
+    for n in ('ref','cohort'):
+        paths=[v/(n+'.parquet') for v in folders.values()]
+        guard(a)
+        run(db,f"COPY (SELECT * FROM {pq(paths)}) TO {q(tmp/n)} (FORMAT PARQUET,COMPRESSION ZSTD,PARTITION_BY (bucket))")
+    if base.exists():shutil.rmtree(base)
+    os.replace(tmp,base)
+    finish_mark(mark,fp,sorted(base.rglob('*.parquet')))
+    log('I2_YEAR_SHARDED',y,len(folders))
+    return base
+
+def quality(a):
+    recent=a.mode=='iq-recent'
+    parent_marker='I1_RECENT_DONE.json' if recent else 'I1_DONE.json'
+    work=private(a.output/'recent_qc') if recent else a.output
+    complete(a,'I2_WAIT_I1_RECENT' if recent else 'I2_WAIT_I1')
+    folders={};years={}
     db=con(a)
     try:
-        # Hash-shard once; every shard subsequently read only once, preserving
-        # all distinct original tokens national, without loading full data into RAM.
-        sortdir=a.output/'private/sharded';mark=a.output/'private/sharded.json'
-        if not reuse(mark,fp):
-            tmp=sortdir.with_name('sharded.tmp')
-            if tmp.exists():shutil.rmtree(tmp)
-            tmp.mkdir(mode=0o700)
-            for n in ('ref','cohort'):
-                paths=[v/(n+'.parquet') for v in folders.values()]
-                guard(a)
-                run(db,f"COPY (SELECT * FROM {pq(paths)}) TO {q(tmp/n)} (FORMAT PARQUET,COMPRESSION ZSTD,PARTITION_BY (bucket))")
-            if sortdir.exists():shutil.rmtree(sortdir)
-            os.replace(tmp,sortdir)
-            finish_mark(mark,fp,sorted(sortdir.rglob('*.parquet')))
+        while True:
+            guard(a)
+            s=ssh_text(f"find {REMOTE}/ready -maxdepth 1 -name '*.json' -printf '%f\\n' 2>/dev/null; echo __STATUS__; cat {REMOTE}/{parent_marker} 2>/dev/null || true; echo __WORKER__; cat {REMOTE}/status.json 2>/dev/null || true")
+            ls,t=s.split('__STATUS__',1);t,ws=t.split('__WORKER__',1)
+            for name in sorted(set(ls.splitlines()),key=lambda x:(x[-9:-5],x),reverse=True):
+                if not re.fullmatch(r'[A-Z]{2}_20\d{2}\.json',name):continue
+                key=name[:-5]
+                if recent and key[-4:]<'2023':continue
+                if key not in folders:
+                    folders[key]=pull_bundle(a,key)
+                    complete(a,'I2_PULL',units_done=len(folders),years_sharded=len(years),active=key)
+            grouped=defaultdict(dict)
+            for k,v in folders.items():grouped[k[-4:]][k]=v
+            for y,fs in sorted(grouped.items(),reverse=True):
+                if y not in years and len(fs)==len(UF):
+                    years[y]=shard_input_year(a,db,y,fs)
+                    complete(a,'I2_SHARD_INPUT',units_done=len(folders),years_sharded=len(years),active=y)
+            if t.strip():
+                p=json.loads(t);need(p['parent_run']==a.parent_run and p['code']==h(__file__),'I1 completion provenance')
+                if len(folders)<p['units']:
+                    time.sleep(5);continue
+                need(len(folders)==p['units'],'I1 bundle coverage')
+                for y,fs in grouped.items():
+                    if y not in years:years[y]=shard_input_year(a,db,y,fs)
+                break
+            if ws.strip():
+                sw=json.loads(ws)
+                if sw.get('run_id')==a.run_id and sw.get('mode') in ('recent','source'):
+                    need(sw.get('status') not in ('V5I_FAILED','V5I_BUDGET_STOP'),'I1 source stopped')
+            time.sleep(60)
+        fp=digest([h(__file__),a.parent_run,[(k,h(v/'ready.json')) for k,v in sorted(folders.items())]])
+        bind(work/'manifest.json',dict(code=h(__file__),parent_run=a.parent_run,input_fp=fp,scope='ORIGINAL_APAC_RECENT_2023_2026' if recent else 'ORIGINAL_APAC_ONLY'))
         for j in range(BUCKETS):
-            guard(a);complete(a,'I2_NATIONAL',shards_done=j,shards_planned=BUCKETS,active=str(j))
-            r=sorted((sortdir/'ref'/f'bucket={j}').glob('*.parquet'));c=sorted((sortdir/'cohort'/f'bucket={j}').glob('*.parquet'))
+            guard(a);complete(a,'I2_NATIONAL_RECENT' if recent else 'I2_NATIONAL',shards_done=j,shards_planned=BUCKETS,active=str(j))
+            r=sorted(p for yr in years.values() for p in (yr/'ref'/f'bucket={j}').glob('*.parquet'))
+            c=sorted(p for yr in years.values() for p in (yr/'cohort'/f'bucket={j}').glob('*.parquet'))
             need(bool(r)==bool(c),'shard mismatch')
-            if r:qc_profile(db,private(a.output/'private/qc'/str(j)),j,r,c,a,digest([fp,j]))
-        report_quality(a)
-        atomic(a.output/'I2_DONE.json',dict(code=h(__file__),parent_run=a.parent_run,units=len(folders),shards=BUCKETS))
-        complete(a,'I2_COMPLETE',shards_done=BUCKETS,shards_planned=BUCKETS)
+            if r:qc_profile(db,private(work/'private/qc'/str(j)),j,r,c,a,digest([fp,j]))
+        report_quality(SimpleNamespace(output=work))
+        if recent:
+            for f1 in ('referencia_pcdt','referencia_nacional'):
+                dest=a.output/(f1+'_recente.tsv');tmp=dest.with_suffix('.tmp')
+                shutil.copyfile(work/(f1+'.tsv'),tmp);os.replace(tmp,dest)
+        # Independent triage report: coverage of original records with
+        # observable consistency; C and PA not automatically promoted.
+        try:make_cohort_report(a,work,recent)
+        except Exception as e:
+            log('I2_COHORT_SCREEN_FAILED',type(e).__name__,str(e))
+            atomic(a.output/('triagem_recente_erro.json' if recent else 'triagem_erro.json'),dict(error_type=type(e).__name__,scope='TRIAGE_NOT_AVAILABLE',production_ready=False))
+        atomic(a.output/('I2_RECENT_DONE.json' if recent else 'I2_DONE.json'),dict(code=h(__file__),parent_run=a.parent_run,units=len(folders),shards=BUCKETS))
+        complete(a,'I2_RECENT_COMPLETE' if recent else 'I2_COMPLETE',shards_done=BUCKETS,shards_planned=BUCKETS)
     finally:
-        try:report_quality(a)
+        try:
+            report_quality(SimpleNamespace(output=work))
+            if recent:
+                for f1 in ('referencia_pcdt','referencia_nacional'):
+                    dest=a.output/(f1+'_recente.tsv');tmp=dest.with_suffix('.tmp')
+                    shutil.copyfile(work/(f1+'.tsv'),tmp);os.replace(tmp,dest)
         finally:db.close()
 
 # ----- I3: sliding window administrative concordance / eligible recovery -----
@@ -472,8 +565,10 @@ def adjacent_metrics(db,targets,evidence,c,u,availability):
         for r in query(db,sql):rows.append(dict(uf=u,comp=c,modo=time_mode,rota=route,janela_completa=ok,**r))
     return rows
 def adjacent(a):
-    need((a.output/'I1_DONE.json').is_file(),'I1 not complete')
-    z=rd(a.output/'I1_DONE.json');need(z['parent_run']==a.parent_run and z['code']==h(__file__),'I1 wrong parent/code')
+    mk=a.output/'I1_RECENT_DONE.json'
+    if not mk.is_file():mk=a.output/'I1_DONE.json'
+    need(mk.is_file(),'I1 recent not complete')
+    z=rd(mk);need(z['parent_run']==a.parent_run and z['code']==h(__file__),'I1 wrong parent/code')
     inv=defaultdict(dict)
     for x in rd(a.output/'inventory.json')['months']:inv[x['uf']][x['comp']]=x['subs']
     db=con(a);units=[]
@@ -605,6 +700,92 @@ def route_case(db,subset,case,rank,ks):
               FROM tar t LEFT JOIN p USING(eid) LEFT JOIN b USING(eid) GROUP BY reason""")
         for r in x:out.append(dict(case=case,ranking=rank,k=k,**r,recall=(r['hit_at_k']/r['groups'] if r['reason']=='KNOWN' and r['groups'] else None)))
     return out
+def wilson(k,n,z=2.241402727604946):
+    # Approximate score bounds; four one-sided diagnostic components,
+    # Bonferroni 0.05. Not a finite-sample or post-selection guarantee.
+    if not n:return (None,None)
+    p=k/n;d=1+z*z/n;m=(p+z*z/(2*n))/d
+    w=z*math.sqrt(p*(1-p)/n+z*z/(4*n*n))/d
+    return max(0,m-w),min(1,m+w)
+
+def ppv(r,w,f,p):
+    if any(x is None for x in (r,w,f)):return None
+    d=p*(r+w)+(1-p)*f
+    return p*r/d if d else None
+
+def screen_policies(db,u,role):
+    # Fixed predeclared grid. Candidate and distractor universe unchanged.
+    # Applied to ALL13 COMMON_RANK only, never selected on CAL.
+    tuples=list(itertools.product((1,2,3,4,6,8),(1,2,4,12,48,999999999),(1,2,4,8,16,32,128),(0,1,2),(0,2,6)))
+    values=','.join('('+','.join(map(str,x))+')' for x in tuples)
+    run(db,"""CREATE OR REPLACE TEMP TABLE head AS
+      SELECT eid,count(*)::BIGINT n,
+        max(ref) FILTER(WHERE rn=1) top_ref,
+        max(routes) FILTER(WHERE rn=1) nr,
+        coalesce(max(routes) FILTER(WHERE rn=2),0) nr2,
+        min(rarity) FILTER(WHERE rn=1) rar,
+        min(bg) FILTER(WHERE rn=1) birth_gap
+      FROM ranks GROUP BY eid""")
+    totals=query(db,"SELECT reason,count(*)::BIGINT n FROM tar GROUP BY reason")
+    ns={x['reason']:x['n'] for x in totals};known=ns.get('KNOWN',0);natural=ns.get('NATURAL',0);masked=ns.get('MASKED',0)
+    # Only top-ranked compatible candidates contribute. All targets, including
+    # zero-candidate episodes, remain in the denominators.
+    rs=query(db,f"""WITH grid AS (SELECT * FROM (VALUES {values}) g(min_routes,max_pool,max_rarity,min_margin,max_birth_gap)),
+    a AS (SELECT g.*,t.reason,t.ref,h.top_ref
+          FROM grid g JOIN head h ON h.nr>=g.min_routes AND h.n<=g.max_pool AND h.rar<=g.max_rarity
+             AND h.nr-h.nr2>=g.min_margin AND h.birth_gap<=g.max_birth_gap
+          JOIN tar t USING(eid)),
+    counts AS (SELECT min_routes,max_pool,max_rarity,min_margin,max_birth_gap,
+          count(*)::BIGINT accepted,
+          count(*) FILTER(WHERE reason='KNOWN' AND top_ref=ref)::BIGINT correct,
+          count(*) FILTER(WHERE reason='KNOWN' AND top_ref<>ref)::BIGINT wrong_known,
+          count(*) FILTER(WHERE reason='NATURAL')::BIGINT wrong_natural,
+          count(*) FILTER(WHERE reason='MASKED')::BIGINT wrong_masked FROM a GROUP BY 1,2,3,4,5)
+    SELECT g.*,coalesce(accepted,0)::BIGINT accepted,coalesce(correct,0)::BIGINT correct,
+       coalesce(wrong_known,0)::BIGINT wrong_known,coalesce(wrong_natural,0)::BIGINT wrong_natural,
+       coalesce(wrong_masked,0)::BIGINT wrong_masked FROM grid g LEFT JOIN counts USING(min_routes,max_pool,max_rarity,min_margin,max_birth_gap)""")
+    out=[]
+    for x in rs:
+        a,c,w,n,m=(x[k] for k in ('accepted','correct','wrong_known','wrong_natural','wrong_masked'))
+        need(a==c+w+n+m,'policy conservation')
+        r=c/known if known else None;wa=w/known if known else None
+        fn=n/natural if natural else None;fm=m/masked if masked else None
+        fpr=max(fn,fm) if fn is not None and fm is not None else None
+        lo=wilson(c,known)[0];wu=wilson(w,known)[1];nu=wilson(n,natural)[1];mu=wilson(m,masked)[1]
+        fu=max(nu,mu) if nu is not None and mu is not None else None
+        prec=c/a if a else None;pl=wilson(c,a,1.959963984540054)[0]
+        bound=ppv(lo,wu,fu,.05)
+        strict=bool(prec is not None and prec>=.995 and pl>=.99 and bound is not None and bound>=.99)
+        out.append(dict(uf=u,role=role,known=known,natural_unknown=natural,masked_unknown=masked,**x,
+             precision=prec,precision_wilson95_lower=pl,recall=r,recall_lower=lo,
+             natural_fpr=fn,masked_fpr=fm,natural_fpr_upper=nu,masked_fpr_upper=mu,
+             projected_ppv05=ppv(r,wa,fpr,.05),projected_ppv20=ppv(r,wa,fpr,.20),projected_ppv05_lower_diagnostic=bound,
+             screen_strict_dev=strict,independent=False))
+    log('I4B_POLICY_GRID',u,role,len(out),'strict',sum(r['screen_strict_dev'] for r in out))
+    return out
+
+def report_policies(a,rs):
+    tsv(a.output/'politicas_blocagem.tsv',rs)
+    keys=('min_routes','max_pool','max_rarity','min_margin','max_birth_gap')
+    audit={(r['uf'],tuple(r[k] for k in keys)):r for r in rs if r['role']=='CAL'}
+    selected=[]
+    for u in ('GO','SP'):
+        gate=[r for r in rs if r['role']=='GATE' and r['uf']==u and r['accepted']>0]
+        if not gate:continue
+        strict=[r for r in gate if r['screen_strict_dev']]
+        if strict:
+            cand=sorted(strict,key=lambda r:(r['recall'] or 0,r['projected_ppv05_lower_diagnostic'] or 0),reverse=True)[:3]
+            mode='STRICT_DEV_ONLY'
+        else:
+            # Diagnostic baseline, not an acceptance policy.
+            cand=sorted(gate,key=lambda r:(r['projected_ppv05_lower_diagnostic'] or -1,r['recall'] or 0,r['accepted']),reverse=True)[:3]
+            mode='NO_STRICT_DEV_POLICY'
+        for i,r in enumerate(cand,1):
+            cal=audit.get((u,tuple(r[k] for k in keys)))
+            selected.append(dict(selection=mode,rank=i,**r))
+            if cal:selected.append(dict(selection=mode,rank=i,**cal))
+    tsv(a.output/'politicas_blocagem_gate_cal.tsv',selected)
+
 def ablate(db,a,folder,u,role):
     p=folder/'anchor.parquet';t=folder/'target.parquet';cfg=rd(folder/'params.json')
     run(db,f"CREATE OR REPLACE TEMP TABLE chosen AS SELECT * FROM {pq([t])} WHERE role={q(role)}")
@@ -632,19 +813,20 @@ def ablate(db,a,folder,u,role):
     unique={x['rota']:x['unique_known'] for x in query(db,"""WITH a AS (SELECT h.eid,h.ref,min(rota) rota,count(*) n FROM hits h JOIN tar t USING(eid) WHERE t.known AND h.ref=t.ref GROUP BY 1,2)
                   SELECT rota,count(*)::BIGINT unique_known FROM a WHERE n=1 GROUP BY rota""")}
     cases=[('ALL13',ROUTES),('V2_5',ROUTES[:5]),('V3_8_ADDED',ROUTES[5:])]+[(r,(r,)) for r in ROUTES]+[('WITHOUT_'+r,tuple(x for x in ROUTES if x!=r)) for r in ROUTES]
-    allrows=[]
+    allrows=[];policies=[]
     for case,subset in cases:
         guard(a);tt=time.monotonic()
         out=route_case(db,subset,case,'COMMON_RANK',cfg['k']);dt=round(time.monotonic()-tt,3)
         for z in out:allrows.append(dict(uf=u,role=role,**z,unique_known_uncapped=unique.get(case,0) if case in ROUTES else None,seconds=dt))
         log('I4_ROUTE',u,role,case,dt)
+        if case=='ALL13':policies=screen_policies(db,u,role)
     tt=time.monotonic()
     for z in route_case(db,ROUTES,'ALL13','V3_ORIGINAL_TIER',cfg['k']):allrows.append(dict(uf=u,role=role,**z,unique_known_uncapped=None,seconds=round(time.monotonic()-tt,3)))
-    return allrows,[dict(uf=u,role=role,**x,**frozen) for x in sample]
+    return allrows,[dict(uf=u,role=role,**x,**frozen) for x in sample],policies
 def report_routes(a):
-    rs=[];sm=[]
+    rs=[];sm=[];policies=[]
     for p in sorted((a.output/'private/route_result').glob('*/*/done.json')):
-        rs+=rd(p.parent/'metrics.json');sm+=rd(p.parent/'sample.json')
+        rs+=rd(p.parent/'metrics.json');sm+=rd(p.parent/'sample.json');policies+=rd(p.parent/'policies.json')
     tsv(a.output/'rotas.tsv',rs);tsv(a.output/'amostragem_rotas.tsv',sm)
     lookup={(r['uf'],r['role'],r['k'],r['case']):r for r in rs if r['ranking']=='COMMON_RANK' and r['reason']=='KNOWN'}
     rows=[]
@@ -655,8 +837,23 @@ def report_routes(a):
             rows.append(dict(uf=u,role=z,k=k,rota=case,known=r['groups'],isolado_hits=r['hit_at_k'],union_hits=allr['hit_at_k'],sem_rota_hits=wo['hit_at_k'],
                 delta_retirada_hits=allr['hit_at_k']-wo['hit_at_k'],delta_retirada_pp=100*(allr['hit_at_k']-wo['hit_at_k'])/r['groups'],unique_known_uncapped=r['unique_known_uncapped']))
     tsv(a.output/'rotas_marginais.tsv',rows)
+    report_policies(a,policies)
+def prepare_routes(a):
+    # This branch is independent of the billion-row census.
+    root,months,inv=inputs(a)
+    db=con(a)
+    try:
+        # Run the exact real month that failed V5I; retain the validated
+        # checkpoint for the recent census. No data copied to the chat/Git.
+        dev_selection(a,db)
+        k=('AC','202601')
+        if k not in months:k=min(months)
+        complete(a,'PRECHECK_MONTH',active='_'.join(k))
+        z=month_job(a,db,root,*k,months[k],a.output/'private/month'/k[0]/k[1],'devrefs')
+        log('PRECHECK_MONTH_OK',*k,sum(r['registros'] for r in z['counts']))
+        route_prepare(a,db);complete(a,'I4_INPUT_COMPLETE')
+    finally:db.close()
 def routes(a):
-    need((a.output/'I2_DONE.json').is_file(),'I2 incomplete')
     raw=ssh_text(f'cat {REMOTE}/I4_INPUT_DONE.json');z=json.loads(raw)
     need(z['code']==h(__file__) and z['parent_run']==a.parent_run,'I4 input provenance')
     db=con(a);n=0
@@ -668,8 +865,8 @@ def routes(a):
             fp=digest([h(__file__),h(folder/'ready.json'),role])
             if not reuse(mk,fp):
                 complete(a,'I4_ROUTES',active=u+'_'+role,route_units_done=n,route_units_planned=4)
-                rs,sm=ablate(db,a,folder,u,role)
-                atomic(out/'metrics.json',rs);atomic(out/'sample.json',sm);finish_mark(mk,fp,[out/'metrics.json',out/'sample.json'])
+                rs,sm,policies=ablate(db,a,folder,u,role)
+                atomic(out/'metrics.json',rs);atomic(out/'sample.json',sm);atomic(out/'policies.json',policies);finish_mark(mk,fp,[out/'metrics.json',out/'sample.json',out/'policies.json'])
             n+=1;report_routes(a)
       atomic(a.output/'I4_DONE.json',dict(code=h(__file__),parent_run=a.parent_run,units=4))
       complete(a,'I4_COMPLETE',route_units_done=4,route_units_planned=4)
@@ -711,9 +908,9 @@ function draw(){let rr=DATA.filter(r=>fields.every(k=>r[k]===document.getElement
     html=html.replace('__DATA__',json.dumps(rs,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c'))
     p=a.output/'boxplots_pcdt.html';t=p.with_suffix('.tmp');t.write_text(html,encoding='utf-8');os.replace(t,p)
 def pack(a):
-    names=('status.json','manifest.json','I1_DONE.json','I2_DONE.json','I3_DONE.json','I4_INPUT_DONE.json','I4_DONE.json',
+    names=('status.json','manifest.json','I1_DONE.json','I1_RECENT_DONE.json','I2_RECENT_DONE.json','I2_DONE.json','I3_DONE.json','I4_INPUT_DONE.json','I4_DONE.json',
       'classes_mensais.tsv','classes_ano.tsv','resumo_uf_pcdt_ano.tsv','distribuicoes.tsv','boxplots_pcdt.html',
-      'referencia_pcdt.tsv','referencia_nacional.tsv','adjacencias_mensal.tsv','adjacencias_ano.tsv','rotas.tsv','rotas_marginais.tsv','amostragem_rotas.tsv','contrato_v5i.json','inventory.json')
+      'referencia_pcdt.tsv','referencia_nacional.tsv','referencia_pcdt_recente.tsv','referencia_nacional_recente.tsv','triagem_coortes_recente.tsv','triagem_coortes.tsv','triagem_recente_erro.json','triagem_erro.json','adjacencias_mensal.tsv','adjacencias_ano.tsv','rotas.tsv','rotas_marginais.tsv','amostragem_rotas.tsv','politicas_blocagem.tsv','politicas_blocagem_gate_cal.tsv','contrato_v5i.json','inventory.json')
     fs=[a.output/n for n in names if (a.output/n).is_file()];need(fs,'no reports')
     p=a.archive;p.parent.mkdir(parents=True,exist_ok=True,mode=0o700);tmp=p.with_suffix('.tmp')
     def write(paths):
@@ -723,7 +920,7 @@ def pack(a):
     if tmp.stat().st_size>10*1024**2:
         keep=[]
         for x in fs:
-            if x.suffix=='.tsv' and x.stat().st_size>400_000 and x.name not in ('rotas.tsv','rotas_marginais.tsv','amostragem_rotas.tsv','referencia_nacional.tsv'):
+            if x.suffix=='.tsv' and x.stat().st_size>400_000 and x.name not in ('rotas.tsv','rotas_marginais.tsv','amostragem_rotas.tsv','referencia_nacional.tsv','referencia_nacional_recente.tsv','politicas_blocagem.tsv','politicas_blocagem_gate_cal.tsv'):
                 with x.open() as fp:
                     r=csv.DictReader(fp,delimiter='\t');rows=[z for z in r if z.get('ano',z.get('comp','')[:4])>='2024']
                     p2=a.output/('recente_'+x.name);tsv(p2,rows,r.fieldnames);keep.append(p2)
@@ -740,11 +937,12 @@ def pack(a):
 def contract(a):
     atomic(a.output/'contrato_v5i.json',dict(version='V5I',production_assignments=0,production_ready=False,test_consumed=False,
       I1='All available G/H disjoint ledger rows, exact cross-class counts; annual EXP and REF_ORIGINAL PID distributions. Classes reflect cohort composition; with U a PID is an isolated record. PA CNSPCN missingness undefined.',
-      I2='Original tokens only in APAC; national grouping across all source UFs; QC flags (not proof or probabilities); annual and retrospective windows 2008-26,2015-26,2015-24; balanced sex 40-60% with >=2 each, age interval tolerance 1mo, short or low evidence separate; Ferré 2025 flags OR. No geographic distance calculation: simultaneous residences and moves are proxies. No PA+APAC duplicate count in reference.',
+      I2='Optional cohort coverage triage flags original consistent records >=80% for priority CQ, NOT probability; C/PA pending. RECENT lane 2023-26 first, separate marker and report; national historical stage subsequently. Original tokens only in APAC; national grouping across all source UFs; QC flags (not proof or probabilities); annual and retrospective windows 2008-26,2015-26,2015-24; balanced sex 40-60% with >=2 each, age interval tolerance 1mo, short or low evidence separate; Ferré 2025 flags OR. No geographic distance calculation: simultaneous residences and moves are proxies. No PA+APAC duplicate count in reference.',
       I3='2024-26 all available UFs. C0 exact, C1 +/-1, C2 +/-2, CV +/-2 and actual validity overlap with maximum three calendar-month differences; complete APAC source windows, unique original token, no invalid raw or sex/age conflicts. AS_OF excludes future source/movement. Unresolved administrative candidates, no ledger change. DEV concordance only on unanimous original key-months, entire target key masked. Groups are key/cohort/profile strata, correlated, not people or independent validation.',
-      I4='GO/SP GATE/CAL V3 exposed DEV, historical 2019-21, targets 2023H2, one episode per reference, max 15000 per role, fixed anchor and sample, heldout ID exclusion, V4G reserve hash exclusion. All routes same compatibility, frequency and K; native V3 tier replay additionally. No ML or final decision precision.',
+      I4='GO/SP GATE/CAL V3 exposed DEV, historical 2019-21, targets 2023H2, one episode per reference, max 15000 per role, fixed anchor and sample, heldout ID exclusion, V4G reserve hash exclusion. All routes same compatibility, frequency and K; native V3 tier replay additionally. I4B predeclared 2268 route/ambiguity abstention policies per UF-role; GATE selection and CAL audit, Wilson diagnostic conditional on prevalence, no independence or production claims. No new ML.',
       exclusions='BI and other PA procedures outside G/H scope not read; distance/region and clinical expected treatment cadence deferred to V5J; CQ not tuned to holdout. Distinct authorizations use UF gestor and authorization. Full individuals never exported in archive.'))
 def selftest(a):
+    a.fixture=True
     db=con(a)
     try:
       # Fixture represents a real ledger joined to native file-row ordinals.
@@ -757,6 +955,26 @@ def selftest(a):
         ('SP','202401','AM','am.parquet',1::BIGINT,'row1','029_DM1','0604','S_x','S','R_a','M','CAND',true,false,true,false,NULL::DOUBLE,NULL::DOUBLE))
         t(uf,competencia,sub,source_file,source_row,row_id,pcdt,procgrp,pid_base,classe_base,pid_experimental,classe_experimental,status_exp,chave_avaliada,conflito_chave,cnspcn_ausente,formato_outro,q_vpp_dev05,q_vpp_dev20)""")
       n=obs_table(db,root,'SP','202401','AM',dict(files=[st(raw)],path=str(ledger)));need(n==2,'selftest native')
+      # Regressão do erro BinderException no primeiro mês. Exercita a função
+      # real inteira, inclusive os CASE agregados, destino e retomada.
+      rawpa=root/'pa.parquet'
+      copy(db,rawpa,"SELECT '11' pa_autoriz,'202401' pa_cmp,'202401' pa_mvm,'350001' pa_gestao,'0604000001' pa_proc_id,'E10' pa_cidpri,'I10' pa_cidsec,'M' pa_sexo,'40' pa_idade,'355030' pa_munpcn,'355030' pa_ufmun,'123' pa_coduni,'P' pa_docorig")
+      ledpa=root/'ledpa.parquet'
+      copy(db,ledpa,f"SELECT * REPLACE ('PA' AS sub,'pa.parquet' AS source_file, 'pa0' AS row_id,'U_z' AS pid_base,'U' AS classe_base,'U_z' AS pid_experimental,'U' AS classe_experimental) FROM {pq([ledger])} WHERE source_row=0")
+      mm=root/'parent.json';atomic(mm,dict(fixture=True))
+      run(db,"CREATE TEMP TABLE devrefs AS SELECT 'a' ref")
+      names={'AM':dict(files=[st(raw)],path=str(ledger),marker=str(mm),marker_sha=h(mm)),
+             'PA0604':dict(files=[st(rawpa)],path=str(ledpa),marker=str(mm),marker_sha=h(mm))}
+      mdir=root/'month'
+      z=month_job(a,db,root,'SP','202401',names,mdir,'devrefs')
+      need(sum(r['registros'] for r in z['counts'])==3,'selftest monthly total')
+      need(sum(r['cnspcn_ausentes'] or 0 for r in z['counts'])==1 and all(r['cnspcn_ausentes'] is None for r in z['counts'] if r['sub']=='PA'),'selftest missing PA/AM')
+      need(len(z['adj'])==3 and month_job(a,db,root,'SP','202401',names,mdir,'devrefs')==z,'selftest monthly restart/sidecars')
+      # Exact per-year and report calculations on the same two sources.
+      summary_counts(a,z['counts'])
+      run(db,f"CREATE OR REPLACE TEMP TABLE annual AS SELECT lane,uf,sub,pcdt,procgrp,pid,{summed()} FROM {pq(z['profiles'])} GROUP BY ALL")
+      need(db.execute("SELECT sum(n) FILTER(WHERE lane='EXP'),sum(n) FILTER(WHERE lane='REF_ORIGINAL') FROM annual").fetchone()==(3,1),'selftest annual conservation')
+      n=obs_table(db,root,'SP','202401','AM',names['AM'])
       p=root/'p.parquet';profile(db,p)
       run(db,f"CREATE OR REPLACE TEMP TABLE annual AS SELECT lane,uf,sub,pcdt,procgrp,pid,{summed()} FROM {pq([p])} GROUP BY ALL")
       r=query(db,metrics_sql('annual'));need(len(r)==2 and any(x['classe']=='ADMIN_M' and x['n_auth']==1 and x['n']==2 for x in r),'selftest class')
@@ -766,6 +984,16 @@ def selftest(a):
       copy(db,coh,"SELECT pid,uf,'2024' ano,sub,pcdt,procgrp,hash(pid)%32 bucket,n FROM annual WHERE lane='REF_ORIGINAL'")
       qc_profile(db,private(root/'qc'),0,[ref],[coh],a,'test')
       need(rd(root/'qc/national.json')[0]['pids']==1,'selftest national')
+      ib=private(root/'year_input');shutil.copyfile(ref,ib/'ref.parquet');shutil.copyfile(coh,ib/'cohort.parquet')
+      # Test per-year partitioning, avoiding inconsistent buckets in the fixture.
+      copy(db,ib/'cohort.parquet',f"SELECT * REPLACE (hash(pid)%{BUCKETS} AS bucket) FROM {pq([coh])}")
+      atomic(ib/'ready.json',dict(test=True))
+      yt=shard_input_year(a,db,'2024',{'SP_2024':ib})
+      need(shard_input_year(a,db,'2024',{'SP_2024':ib})==yt and len(list(yt.rglob('*.parquet')))==2,'selftest year shard reuse')
+      old=a.mode;a.mode='iq-recent'
+      try:qc_profile(db,private(root/'qc_recent'),0,[ref],[coh],a,'test-recent')
+      finally:a.mode=old
+      need(any(r['escopo']=='RECENTE_2023_2026' for r in rd(root/'qc_recent/national.json')),'selftest recent scope')
       run(db,"""CREATE OR REPLACE TEMP TABLE t0 AS SELECT * FROM (VALUES
        ('a','202401','AM','029_DM1','0604',1,100,110,'R_a','MASKED_DEV_KEY_MONTH',1::BIGINT),
        ('b','202401','PA','029_DM1','0604',1,100,110,NULL,'UNRESOLVED',1::BIGINT),
@@ -790,14 +1018,88 @@ def selftest(a):
       copy(db,folder/'anchor.parquet','SELECT '+cols.replace('R_a',refid)+" UNION ALL SELECT "+cols.replace('R_a','R_b'))
       copy(db,folder/'target.parquet',"SELECT 'GATE' role,'E' eid,"+cols.replace('R_a',refid))
       atomic(folder/'params.json',dict(broad_freq=128,strong_freq=128,k=[96]))
-      rs,sm=ablate(db,a,folder,'SP','GATE')
+      rs,sm,pp=ablate(db,a,folder,'SP','GATE')
+      need(len(pp)==2268 and any(x['correct']==1 for x in pp) and not any(x['screen_strict_dev'] for x in pp),'selftest policy grid/no false assurance')
+      report_policies(a,pp)
       need(len([r for r in rs if r['case']=='ALL13' and r['reason']=='KNOWN' and r['hit_at_k']==1])==2,'selftest ablation')
       need(all(any(r['case']==x and r['hit_at_k']==1 for r in rs) for x in ROUTES),'selftest routes')
-      log('SELFTEST_OK V5I: ledger/native grain, class counts, national QC, masked temporal veto, future exclusion, 13 routes')
+      # Exercise full route preparation (real file names, manifests and
+      # role-specific SQL), not merely the ablation on a prebuilt fixture.
+      globals_v2,globals_v3=V2,V3
+      v2=private(root/'v2');v3=private(root/'v3')
+      ids=[str(i).zfill(64) for i in range(1,15) if db.execute("SELECT hash('v4g_person_20261222:'||?)%100<90",[str(i).zfill(64)]).fetchone()[0]][:4]
+      need(len(ids)==4,'fixture IDs')
+      for vv in (v2,v3):
+          private(vv/'reports');atomic(vv/'reports/final.json',dict(status='FINALIZADO',aplicados=0))
+      atomic(v2/'manifest.json',dict(digest='fixture'))
+      atomic(v3/'manifest.json',dict(config=dict(broad_freq=128,strong_freq=128)))
+      private(v3/'private/reserve')
+      copy(db,v3/'private/reserve/heldout.parquet',"SELECT NULL::VARCHAR ref WHERE false")
+      sample_sql=' UNION ALL '.join("SELECT "+q('E'+str(i))+" eid,"+cols.replace("'R_a'",q(ref)) for i,ref in enumerate(ids))
+      copy(db,root/'ep_fixture.parquet',sample_sql)
+      copy(db,root/'ep_empty.parquet','SELECT * FROM '+pq([root/'ep_fixture.parquet'])+' WHERE false')
+      copy(db,root/'au_fixture.parquet','SELECT DISTINCT ref,true ok FROM '+pq([root/'ep_fixture.parquet']))
+      copy(db,root/'au_empty.parquet','SELECT * FROM '+pq([root/'au_fixture.parquet'])+' WHERE false')
+      def fake_shards(base,pattern,filename,n,src,empty):
+          for j in range(n):
+              dest=private(base/(pattern+f'_{j:02d}'))/filename
+              shutil.copyfile(src if j==0 else empty,dest)
+              atomic(dest.parent/'done.json',dict(digest='fixture',files={filename:dest.stat().st_size}))
+      for idx,u in enumerate(('GO','SP')):
+          for period in ('A_201901_202112','T_202307_202312'):
+              fake_shards(v2/'private',f'ep_{period}_{u}','episodios.parquet',16,root/'ep_fixture.parquet',root/'ep_empty.parquet')
+          for j,role in enumerate(('GATE','CAL')):
+              p1=private(v3/'private'/f'sample_{role}_{u}')/'targets.parquet'
+              copy(db,p1,f"SELECT eid,ref FROM {pq([root/'ep_fixture.parquet'])} WHERE ref={q(ids[2*idx+j])}")
+      for period in ('A_201901_202112','T_202307_202312'):
+          fake_shards(v2/'private',f'audit_{period}','auditoria.parquet',8,root/'au_fixture.parquet',root/'au_empty.parquet')
+      globals()['V2']=v2;globals()['V3']=v3
+      try:
+          route_prepare(a,db)
+          need((a.output/'I4_INPUT_DONE.json').is_file(),'selftest prepare done')
+          for u in ('GO','SP'):
+              need(db.execute('SELECT count(*) FROM '+pq([a.output/'routes/bundles'/u/'target.parquet'])).fetchone()[0]==2,'selftest prepared GATE/CAL')
+          route_prepare(a,db)
+          # Full source worker 2023–26, then old years, using exact checkpoint
+          # paths and real report writers. Stub only remote location metadata.
+          old_globals={k:globals()[k] for k in ('G','H','inputs')}
+          root2=private(root/'history')
+          rawn=root2/'am.parquet';ledn=root2/'ledger.parquet'
+          copy(db,rawn,f"SELECT * REPLACE ('202201' AS ap_cmp,'202201' AS ap_mvm) FROM {pq([raw])}")
+          copy(db,ledn,f"SELECT * REPLACE ('202201' AS competencia) FROM {pq([ledger])}")
+          # Name the native file relative to common ROOT, as the ledgers do.
+          copy(db,root2/'ledger.parquet',f"SELECT * REPLACE ('history/am.parquet' AS source_file) FROM {pq([ledn])}")
+          hist={'AM':dict(files=[st(rawn)],path=str(ledn),marker=str(mm),marker_sha=h(mm))}
+          units={('SP','202401'):names,('SP','202201'):hist}
+          inv={('SP','202401'):{'AM':[st(raw)],'PA':[st(rawpa)]},('SP','202201'):{'AM':[st(rawn)]}}
+          globals()['G']=private(root/'fake_G');globals()['H']=private(root/'fake_H')
+          atomic(globals()['G']/'manifest.json',dict(test=True));atomic(globals()['H']/'manifest.json',dict(test=True))
+          globals()['inputs']=lambda _a:(root,units,inv)
+          aa=SimpleNamespace(**vars(a));aa.output=private(root/'source_endtoend');aa.progress={};aa.mode='recent'
+          try:
+              source(aa)
+              need(rd(aa.output/'I1_RECENT_DONE.json')['units']==1,'selftest recent marker')
+              adjacent(aa)
+              need(rd(aa.output/'I3_DONE.json')['units']==1,'selftest adjacent worker')
+              mtime=(aa.output/'ready/SP_2024.json').stat().st_mtime_ns
+              aa.mode='source';source(aa)
+              need(rd(aa.output/'I1_DONE.json')['units']==2 and (aa.output/'ready/SP_2024.json').stat().st_mtime_ns==mtime,'selftest real annual checkpoint reuse')
+              with (aa.output/'classes_mensais.tsv').open() as fp:
+                  rr=list(csv.DictReader(fp,delimiter='\t'))
+              need(sum(int(r['registros']) for r in rr)==5,'selftest entire annual rollup')
+              rows=rd(root/'qc_recent/cohort.json')
+              tsv(root/'ref_fixture.tsv',rows)
+              # Fixture history only 2022; recent triage sees 2024 records.
+              cohort_summary(aa.output/'resumo_uf_pcdt_ano.tsv',root/'ref_fixture.tsv',root/'triage_fixture.tsv',True)
+              need((root/'triage_fixture.tsv').is_file(),'selftest cohort coverage')
+          finally:
+              for k,val in old_globals.items():globals()[k]=val
+      finally:globals()['V2']=globals_v2;globals()['V3']=globals_v3
+      log('SELFTEST_OK V5I1: real AM/PA month path, full recent/history resume, national/recent QC, temporal veto, 13 routes, 2268 policies, route prep')
     finally:db.close()
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode',choices=('source','iq','adjacent','routes','self-test','pack'))
+    p.add_argument('mode',choices=('prepare','recent','source','iq','iq-recent','adjacent','routes','self-test','pack'))
     p.add_argument('--output',type=Path,required=True);p.add_argument('--archive',type=Path)
     p.add_argument('--run-id',default='fixture');p.add_argument('--parent-run',default='fixture')
     p.add_argument('--memory',default='12GB');p.add_argument('--threads',type=int,default=3);p.add_argument('--max-rss-gib',type=int,default=24);p.add_argument('--budget-min',type=int,default=900)
@@ -805,14 +1107,10 @@ def main():
     private(a.output)
     if a.mode=='pack':need(a.archive is not None,'archive');pack(a);return
     if a.mode=='self-test':selftest(a);return
-    expected='bureta' if a.mode in ('source','adjacent') else 'pipeta'
+    expected='bureta' if a.mode in ('prepare','recent','source','adjacent') else 'pipeta'
     need(socket.gethostname().split('.')[0]==expected,'incorrect host')
     need(re.fullmatch(r'[0-9]{8}_[0-9]{6}',a.run_id) and re.fullmatch(r'[0-9]{8}_[0-9]{6}',a.parent_run),'invalid run')
-    if expected=='pipeta' and a.mode=='routes':
-        # V5F guard's stricter thermal limit is triggered by iq.
-        a.mode='iq'
-        worker=routes
-    else:worker={'source':source,'iq':quality,'adjacent':adjacent,'routes':routes}[a.mode]
+    worker={'prepare':prepare_routes,'recent':source,'source':source,'iq':quality,'iq-recent':quality,'adjacent':adjacent,'routes':routes}[a.mode]
     contract(a)
     try:
         complete(a,'START');worker(a)
